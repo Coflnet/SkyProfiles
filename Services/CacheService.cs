@@ -99,6 +99,9 @@ public class CacheService
                 return entry.Data;
             }
             var members = JsonSerializer.Deserialize<ProfileResponse>(response);
+            // players without SkyBlock data come back as "profiles": null
+            if (members?.profiles == null)
+                return entry?.Data;
             foreach (var profile in members.profiles)
             {
                 foreach (var member in profile.members)
@@ -208,7 +211,10 @@ public class CacheService
         return data;
     }
 
-    internal async Task<string> GetActiveProfile(string playerId)
+    /// <summary>Raw Hypixel garden document of a profile (the garden is shared by all coop members).</summary>
+    internal Task<string> GetGardenJson(Guid profileId) => Proxy($"/v2/skyblock/garden?profile={profileId:n}");
+
+    internal async Task<string?> GetActiveProfile(string playerId)
     {
         var activeProfile = activeProfiles.Where(p => p.PlayerId == Guid.Parse(playerId)).FirstOrDefault().Execute();
         if (activeProfile == null)
@@ -216,7 +222,7 @@ public class CacheService
             await GetProfileJson(Guid.Parse(playerId), Guid.Empty, DateTime.UtcNow.AddDays(-1));
             activeProfile = activeProfiles.Where(p => p.PlayerId == Guid.Parse(playerId)).FirstOrDefault().Execute();
         }
-        return activeProfile.ProfileId.ToString();
+        return activeProfile?.ProfileId.ToString();
     }
 
     internal async Task<Models.Museum.Player> GetMuseum(Guid parsedUserId, Guid parsedProfile, DateTimeOffset after)

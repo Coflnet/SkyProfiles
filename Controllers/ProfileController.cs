@@ -71,7 +71,7 @@ namespace Sky.PlayerInfo.Controllers
 
         [HttpGet]
         [Route("{userId}/active")]
-        public Task<string> GetActiveProfile(string userId)
+        public Task<string?> GetActiveProfile(string userId)
         {
             return profileServie.GetActiveProfile(userId);
         }
@@ -117,6 +117,16 @@ namespace Sky.PlayerInfo.Controllers
         {
             var raw = await profileServie.GetFullRawResponse(userId, profileId, forceRefresh);
             return Content(raw, "application/json");
+        }
+
+        [HttpGet]
+        [Route("{userId}/{profileId}/data/garden")]
+        public async Task<ActionResult<GardenData>> GetProfileGarden(string userId, string profileId)
+        {
+            if (!Guid.TryParse(userId, out var parsedUserId))
+                return BadRequest("userId must be a uuid");
+            var garden = await profileServie.GetGardenData(parsedUserId.ToString("n"), profileId);
+            return garden == null ? NotFound("no profile found for the player") : garden;
         }
 
         [HttpGet]

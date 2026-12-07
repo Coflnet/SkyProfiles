@@ -31,7 +31,7 @@ namespace Sky.PlayerInfo
         public void ConfigureServices(IServiceCollection services)
         {
 
-            services.AddControllers().AddJsonOptions(option =>
+            services.AddControllers(options => options.Filters.Add<ProfileNotFoundFilter>()).AddJsonOptions(option =>
             {
                 option.JsonSerializerOptions.DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault;
             });

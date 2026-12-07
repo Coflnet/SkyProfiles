@@ -1,2 +1,4 @@
 obj/
 bin/
+Client/out
+/Client/*nupkg

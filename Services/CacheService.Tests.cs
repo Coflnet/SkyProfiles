@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Cassandra;
 using Coflnet.Sky.Proxy.Client.Api;
 using Microsoft.Extensions.Configuration;
+using AwesomeAssertions;
 using Moq;
 using NUnit.Framework;
 
@@ -85,6 +86,33 @@ public class CacheServiceTests
         else
             Assert.That((await cache.GetProfileData(player, freshAfter)).lastLogout, Is.EqualTo(42));
         proxy.Verify(p => p.ProxyHypixelGetAsync(It.IsAny<string>(), It.IsAny<int>(), It.Is<CancellationToken>(t => t.CanBeCanceled)), scenario == "fresh" ? Times.Never() : Times.Once());
+    }
+
+    [Test]
+    public async Task PlayerWithoutSkyblockProfilesHasNoActiveProfile()
+    {
+        using var cluster = Cluster.Builder().AddContactPoint("127.0.0.1").Build();
+        var clusterMock = new Mock<ICluster>();
+        clusterMock.SetupGet(c => c.Configuration).Returns(cluster.Configuration);
+        clusterMock.SetupGet(c => c.Metadata).Throws(new AlreadyExistsException("cache_test", "profiles"));
+        var session = new Mock<ISession>();
+        session.SetupGet(s => s.Cluster).Returns(clusterMock.Object);
+        session.SetupGet(s => s.Keyspace).Returns("cache_test");
+        session.Setup(s => s.Execute(It.IsAny<IStatement>())).Returns(() => new RowSet());
+        session.Setup(s => s.PrepareAsync(It.IsAny<string>())).Returns(() =>
+        {
+            var prepared = new Mock<PreparedStatement>();
+            prepared.Setup(p => p.Bind(It.IsAny<object[]>())).Returns(() => new BoundStatement());
+            return Task.FromResult(prepared.Object);
+        });
+        session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>(), It.IsAny<string>())).Returns(Task.FromResult(new RowSet()));
+        var proxy = new Mock<IProxyApi>();
+        proxy.Setup(p => p.ProxyHypixelGetAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("{\"success\":true,\"profiles\":null}");
+        var cache = new CacheService(new ConfigurationBuilder().Build(), proxy.Object, session.Object);
+
+        (await cache.GetActiveProfile(player.ToString())).Should().BeNull();
+        (await cache.GetProfileJson(player, Guid.Empty, DateTimeOffset.UtcNow)).Should().BeNull();
     }
 
     private class CachedRows : RowSet

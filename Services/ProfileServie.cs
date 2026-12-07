@@ -95,18 +95,98 @@ namespace Sky.PlayerInfo.Service
             return root;
         }
 
-        public async Task<string> GetActiveProfile(string playerId)
+        public async Task<string?> GetActiveProfile(string playerId)
         {
-            return await cacheService.GetActiveProfile(playerId);
+            return await (ActiveProfileLookup ?? cacheService.GetActiveProfile)(playerId);
         }
 
+        /// <summary>The active profile lookup, replaceable in tests.</summary>
+        internal Func<string, Task<string?>>? ActiveProfileLookup { get; set; }
+
+        /// <summary>Resolves "current" to the active profile. Throws <see cref="ProfileNotFoundException"/> instead of passing null on, which would share cache keys between players.</summary>
         private async Task<string> MapProfileId(string playerId, string profileId)
         {
-            if (string.IsNullOrEmpty(profileId) || profileId == "current")
+            if (!string.IsNullOrEmpty(profileId) && profileId != "current")
+                return profileId;
+            return await GetActiveProfile(playerId) ?? throw new ProfileNotFoundException(playerId);
+        }
+
+        /// <summary>Lifetime of an empty garden answer after a failed Hypixel read or an unknown player, so repeats do not hit Hypixel again.</summary>
+        internal static readonly TimeSpan GardenFailureTtl = TimeSpan.FromMinutes(20);
+
+        /// <summary>The Hypixel garden read, replaceable in tests.</summary>
+        internal Func<Guid, Task<string>>? GardenFetcher { get; set; }
+
+        /// <summary>
+        /// Garden experience of the profile, cached for <see cref="MaxCacheAge"/>. The garden is not part of the member
+        /// document, it needs its own Hypixel request. A failed read (any proxy error, <c>success:false</c>, bad JSON) yields an
+        /// empty answer cached for <see cref="GardenFailureTtl"/>. Null when the player has no resolvable profile (also cached that long).
+        /// </summary>
+        public async Task<GardenData?> GetGardenData(string playerId, string profileId)
+        {
+            var notFoundKey = "p2garden-nf" + playerId;
+            var isCurrent = profileId is null or "" or "current";
+            if (isCurrent && await distributedCache.GetAsync(notFoundKey) != null)
+                return null;
+            var profile = await ResolveGardenProfile(playerId, profileId);
+            if (profile == Guid.Empty)
             {
-                return await GetActiveProfile(playerId);
+                // only a failed "current" lookup says something about the player, a bad explicit id must not hide a real profile
+                if (isCurrent)
+                    await Save(notFoundKey, [1], GardenFailureTtl);
+                return null;
             }
-            return profileId;
+            var key = GetKey("garden", profile.ToString());
+            var cached = await distributedCache.GetAsync(key);
+            if (cached != null)
+                return JsonSerializer.Deserialize<GardenData>(cached) ?? new GardenData();
+            var (data, ttl) = await ReadGarden(profile);
+            await Save(key, JsonSerializer.SerializeToUtf8Bytes(data), ttl);
+            return data;
+        }
+
+        /// <summary>The profile uuid, <see cref="Guid.Empty"/> when it cannot be resolved (no profile, lookup failure, not a uuid).</summary>
+        private async Task<Guid> ResolveGardenProfile(string playerId, string profileId)
+        {
+            try
+            {
+                var mapped = await MapProfileId(playerId, profileId);
+                return Guid.TryParse(mapped, out var profile) ? profile : Guid.Empty;
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"no profile for {playerId}: {e.Message}");
+                return Guid.Empty;
+            }
+        }
+
+        private async Task<(GardenData Data, TimeSpan Ttl)> ReadGarden(Guid profile)
+        {
+            try
+            {
+                var fetch = GardenFetcher ?? cacheService.GetGardenJson;
+                return (ParseGarden(await fetch(profile)), MaxCacheAge);
+            }
+            catch (Exception e)
+            {
+                // the proxy client throws ApiException (status 0 and >= 400), an empty body gives IndexOutOfRangeException
+                Console.WriteLine($"garden read for {profile} failed: {e.GetType().Name} {e.Message}");
+                return (new GardenData(), GardenFailureTtl);
+            }
+        }
+
+        /// <summary>Reads <c>garden.garden_experience</c>; a missing or mistyped field means the experience is unknown (null), not zero.</summary>
+        internal static GardenData ParseGarden(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+                return new GardenData();
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("garden", out var garden) || garden.ValueKind != JsonValueKind.Object)
+                return new GardenData();
+            if (!garden.TryGetProperty("garden_experience", out var experience) || experience.ValueKind != JsonValueKind.Number)
+                return new GardenData();
+            return new GardenData { Experience = experience.GetDouble() };
         }
 
         private async Task GetProfileStats(string uuid, string profileId, bool forceRefresh = false)
@@ -182,9 +262,11 @@ namespace Sky.PlayerInfo.Service
             return data;
         }
 
-        private async Task Save(string key, byte[] data)
+        private Task Save(string key, byte[] data) => Save(key, data, MaxCacheAge);
+
+        private async Task Save(string key, byte[] data, TimeSpan ttl)
         {
-            await distributedCache.SetAsync(key, data, new DistributedCacheEntryOptions() { AbsoluteExpirationRelativeToNow = MaxCacheAge });
+            await distributedCache.SetAsync(key, data, new DistributedCacheEntryOptions() { AbsoluteExpirationRelativeToNow = ttl });
         }
 
         public async Task<ForgeData> GetForgeData(string playerId, string profileId)
@@ -269,6 +351,15 @@ namespace Sky.PlayerInfo.Service
     public class GreenhouseData
     {
         public List<string> DiscoveredCrops { get; set; } = new();
+    }
+
+    /// <summary>The player has no resolvable profile; mapped to 404.</summary>
+    public class ProfileNotFoundException(string playerId) : Exception($"no profile found for {playerId}");
+
+    public class GardenData
+    {
+        /// <summary>Total garden experience of the profile, null when Hypixel did not report it.</summary>
+        public double? Experience { get; set; }
     }
 
     public class MappingConstants
