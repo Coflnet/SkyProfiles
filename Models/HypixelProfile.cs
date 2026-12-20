@@ -447,6 +447,15 @@ public class _0
         [JsonPropertyName("inventory")]
         public Inventory inventory { get; set; }
 
+        [JsonPropertyName("shared_inventory")]
+        public System.Text.Json.JsonElement? shared_inventory { get; set; }
+
+        [JsonPropertyName("shards")]
+        public System.Text.Json.JsonElement? shards { get; set; }
+
+        [JsonPropertyName("loadout")]
+        public System.Text.Json.JsonElement? loadout { get; set; }
+
         [JsonPropertyName("collection")]
         public Collection collection { get; set; }
 
@@ -4975,6 +4984,9 @@ public class _0
 
     public class BagContents
     {
+        [JsonPropertyName("sacks_bag")]
+        public System.Text.Json.JsonElement? sacks_bag { get; set; }
+
         [JsonPropertyName("potion_bag")]
         public PotionBag potion_bag { get; set; }
 
