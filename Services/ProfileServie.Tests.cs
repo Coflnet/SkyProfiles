@@ -64,6 +64,28 @@ public class ProfileServieHotMTests
 public class ProfileServieProfilesTests
 {
     [Test]
+    public void ReadsCurrentInventoryLocations()
+    {
+        var member = JsonSerializer.Deserialize<Member>("""
+            {
+              "inventory": { "bag_contents": { "sacks_bag": { "type": 0, "data": "sacks" } } },
+              "shards": { "owned": [{ "type": "PEST", "amount_owned": 3 }] },
+              "shared_inventory": { "carnival_mask_inventory_contents": { "type": 0, "data": "masks" } },
+              "loadout": { "armor": { "1": { "HELMET": { "data": "helmet" } }, "equipped_set": 2 } }
+            }
+            """);
+
+        var profile = JsonSerializer.SerializeToElement(member);
+        var bags = profile.GetProperty("inventory").GetProperty("bag_contents");
+        bags.GetProperty("sacks_bag").GetProperty("data").GetString().Should().Be("sacks");
+        var masks = profile.GetProperty("shared_inventory").GetProperty("carnival_mask_inventory_contents");
+        masks.GetProperty("data").GetString().Should().Be("masks");
+        profile.GetProperty("shards").GetProperty("owned")[0].GetProperty("amount_owned").GetInt32().Should().Be(3);
+        var armor = profile.GetProperty("loadout").GetProperty("armor");
+        armor.GetProperty("1").GetProperty("HELMET").GetProperty("data").GetString().Should().Be("helmet");
+    }
+
+    [Test]
     public void PlayerWithoutSkyblockStatsHasNoProfiles()
     {
         ProfileServie.BuildProfileRoot(null).Profiles.Should().BeEmpty();
