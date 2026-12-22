@@ -73,8 +73,12 @@ internal class ProfileStore
     {
         try
         {
-            await Insert(entry, entry.SavedAt);
-            await DeleteVersionsBefore(entry);
+            // one partition, so every replica applies both together and never has the delete without the new version
+            var batch = session.CreateBatch(BatchType.Unlogged);
+            batch.Append(Insert(entry, entry.SavedAt));
+            batch.Append(DeleteVersionsBefore(entry));
+            await batch.ExecuteAsync();
+            Writes.WithLabels("stored").Inc();
         }
         catch (QueryValidationException e)
         {
@@ -85,55 +89,58 @@ internal class ProfileStore
 
     /// <summary>
     /// Call for a stored row that gets served as is: copies it from the legacy table or renews it when it is due.
-    /// The shared part follows its members, it is written by their refresh and could otherwise expire before them.
+    /// The shared part is only written by a refresh of its members, so a read of a member keeps it as well.
     /// </summary>
     public async Task KeepAvailable(StoredProfile stored)
     {
         Reads.WithLabels(stored.IsLegacy ? "legacy" : "latest").Inc();
-        if (!IsWriteDue(stored))
-            return;
+        var profileId = stored.Entry.ProfileId;
+        await TryKeep(profileId, () => RewriteWhenDue(stored));
+        if (stored.Entry.Part != Guid.Empty)
+            await TryKeep(profileId, async () => await RewriteWhenDue(await Find(profileId, Guid.Empty)));
+    }
+
+    private async Task TryKeep(Guid profileId, Func<Task> keep)
+    {
         try
         {
-            await Rewrite(stored);
-            if (stored.Entry.Part == Guid.Empty)
-                return;
-            var shared = await Find(stored.Entry.ProfileId, Guid.Empty);
-            if (shared != null)
-                await Rewrite(shared);
+            await keep();
         }
         catch (Exception e)
         {
             Writes.WithLabels("failed").Inc();
-            logger.LogError(e, "Could not keep profile {Profile} in {Table}", stored.Entry.ProfileId, TableName);
+            logger.LogError(e, "Could not keep profile {Profile} in {Table}", profileId, TableName);
         }
     }
 
     private bool IsWriteDue(StoredProfile stored) => stored.IsLegacy || stored.Entry.SavedAt < DateTimeOffset.UtcNow - RenewAfter;
 
-    private Task Rewrite(StoredProfile stored)
+    private async Task RewriteWhenDue(StoredProfile? stored)
     {
+        if (stored == null || !IsWriteDue(stored))
+            return;
         var entry = stored.Entry;
         // These write times lose against a refresh of the same version that happens at the same time.
         var writtenAt = stored.IsLegacy ? DateTimeOffset.UnixEpoch : entry.SavedAt.AddMilliseconds(1);
         entry.SavedAt = DateTimeOffset.UtcNow;
-        return Insert(entry, writtenAt);
+        await Insert(entry, writtenAt).ExecuteAsync();
+        Writes.WithLabels("stored").Inc();
     }
 
-    private async Task Insert(ProfileEntry entry, DateTimeOffset writtenAt)
+    private CqlCommand Insert(ProfileEntry entry, DateTimeOffset writtenAt)
     {
         var insert = latest.Insert(entry);
         insert.SetTTL(TtlSeconds);
         insert.SetTimestamp(writtenAt);
-        await insert.ExecuteAsync();
-        Writes.WithLabels("stored").Inc();
+        return insert;
     }
 
-    private Task DeleteVersionsBefore(ProfileEntry entry)
+    private CqlCommand DeleteVersionsBefore(ProfileEntry entry)
     {
         var (profileId, part, lastChange) = (entry.ProfileId, entry.Part, entry.LastChange);
         var delete = latest.Where(p => p.ProfileId == profileId && p.Part == part && p.LastChange < lastChange).Delete();
         delete.SetTimestamp(entry.SavedAt);
-        return delete.ExecuteAsync();
+        return delete;
     }
 
     /// <summary>A missing or unusable table reads as empty, the profile then comes from the next source.</summary>

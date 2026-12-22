@@ -112,8 +112,10 @@ public class CacheService
         foreach (var entry in entries)
             await profiles.Save(entry);
         var generalInfo = JsonSerializer.Deserialize<Root>(response);
+        // a profile without any usable member says nothing about what is stored
+        generalInfo.profiles.RemoveAll(p => p == null || !entries.Any(e => e.ProfileId == Guid.Parse(p.profile_id)));
         await SaveGeneralInfo(generalInfo, requestedAt);
-        var selected = generalInfo.profiles.Where(p => p?.selected == true).FirstOrDefault();
+        var selected = generalInfo.profiles.Where(p => p.selected).FirstOrDefault();
         if (selected != null)
         {
             // update active profile user has selected (currently playing on)
@@ -156,7 +158,7 @@ public class CacheService
 
     private async Task SaveGeneralInfo(Root generalInfo, DateTimeOffset requestedAt)
     {
-        foreach (var profile in generalInfo.profiles.Where(p => p?.members != null))
+        foreach (var profile in generalInfo.profiles)
         {
             foreach (var member in profile.members.Keys)
             {

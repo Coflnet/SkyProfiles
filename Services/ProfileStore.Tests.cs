@@ -152,6 +152,78 @@ public class ProfileStoreTests
         db.SavedAt(New, profile, Guid.Empty).Should().BeCloseTo(Now, TimeSpan.FromMinutes(1));
     }
 
+    [TestCase(1, 20, "shared")]
+    [TestCase(20, 1, "member")]
+    public async Task MemberAndSharedPartAreRenewedByTheirOwnAge(int memberDays, int sharedDays, string renewed)
+    {
+        db.Put(New, profile, player, "member", Now.AddDays(-memberDays), Now.AddDays(-memberDays));
+        db.Put(New, profile, Guid.Empty, "shared", Now.AddDays(-sharedDays), Now.AddDays(-sharedDays));
+
+        await Cache().GetProfileJson(player, profile);
+
+        db.ProfileWrites.Should().ContainSingle().Which.Values.Should().Contain(renewed);
+    }
+
+    [Test]
+    public async Task FailedSharedRenewalIsRetriedOnTheNextRead()
+    {
+        db.Put(New, profile, player, "member", Now, Now);
+        db.Put(New, profile, Guid.Empty, "shared", Now.AddDays(-20), Now.AddDays(-20));
+        var cache = Cache();
+        db.Failure = cql => cql.StartsWith("INSERT") ? new TimeoutException() : null;
+        (await cache.GetProfileJson(player, profile)).Should().Be("member");
+        db.Failure = _ => null;
+
+        await cache.GetProfileJson(player, profile);
+
+        db.SavedAt(New, profile, Guid.Empty).Should().BeCloseTo(Now, TimeSpan.FromMinutes(1));
+    }
+
+    [Test]
+    public async Task TwoMembersRenewTheSharedPartOnce()
+    {
+        foreach (var part in new[] { player, mate, Guid.Empty })
+            db.Put(New, profile, part, "data", Now.AddDays(-20), Now.AddDays(-20));
+        var cache = Cache();
+
+        await cache.GetProfileJson(player, profile);
+        await cache.GetProfileJson(mate, profile);
+
+        db.ProfileWrites.Where(w => w.Values.Contains(Guid.Empty)).Should().ContainSingle();
+    }
+
+    [TestCase(",\"members\":{}")]
+    [TestCase(",\"members\":null")]
+    [TestCase(",\"members\":{\"11111111111111111111111111111111\":{}}")]
+    [TestCase("")]
+    public async Task ProfileWithoutUsableMembersWritesNothing(string members)
+    {
+        db.Put(New, profile, player, "stored", Now.AddDays(-1), Now.AddDays(-1));
+        db.Put(New, profile, Guid.Empty, "shared", Now.AddDays(-1), Now.AddDays(-1));
+        HypixelAnswers($$"""{"success":true,"profiles":[{"profile_id":"{{profile}}","selected":true{{members}}}]}""");
+
+        (await Cache().GetProfileJson(player, profile, Now)).Should().Be("stored");
+
+        db.Executed.Should().OnlyContain(e => e.Cql.StartsWith("SELECT"));
+    }
+
+    [Test]
+    public async Task VersionAndDeleteOfTheOlderOnesAreOneBatch()
+    {
+        HypixelAnswers(Profiles(profile, Member(5)));
+
+        await Cache().GetProfileJson(player, profile);
+
+        db.Batches.Should().HaveCount(3).And.OnlyContain(b => b.BatchType == BatchType.Unlogged && b.ConsistencyLevel == null);
+        db.ProfileWrites.Should().HaveCount(6);
+        foreach (var pair in db.ProfileWrites.Chunk(2))
+        {
+            pair[0].Cql.Should().StartWith("INSERT");
+            pair[1].Cql.Should().StartWith("DELETE").And.Contain("USING TIMESTAMP ?");
+            pair[1].Values[0].Should().Be(TtlAndTimestamp(pair[0].Values).Timestamp);
+        }
+    }
+
     [Test]
     public void MissingSharedPartIsAMissingProfile()
     {

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Cassandra;
@@ -23,6 +24,7 @@ internal sealed class FakeProfileTables : IDisposable
     public Mock<ISession> Session { get; } = new();
     public List<(string Cql, object[] Values)> Executed { get; } = new();
     public List<string> Schema { get; } = new();
+    public List<BatchStatement> Batches { get; } = new();
     public Func<string, Exception?> Failure { get; set; } = _ => null;
 
     public IEnumerable<(string Cql, object[] Values)> ProfileWrites =>
@@ -35,6 +37,7 @@ internal sealed class FakeProfileTables : IDisposable
         clusterMock.SetupGet(c => c.Metadata).Throws(new AlreadyExistsException("cache_test", "profiles"));
         Session.SetupGet(s => s.Cluster).Returns(clusterMock.Object);
         Session.SetupGet(s => s.Keyspace).Returns("cache_test");
+        Session.SetupGet(s => s.BinaryProtocolVersion).Returns(4);
         Session.Setup(s => s.Execute(It.IsAny<string>())).Returns((string cql) =>
         {
             Schema.Add(cql);
@@ -52,7 +55,8 @@ internal sealed class FakeProfileTables : IDisposable
             });
             return Task.FromResult(prepared.Object);
         });
-        Session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>(), It.IsAny<string>())).Returns((IStatement statement, string _) => Run(bound[statement]));
+        Session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>(), It.IsAny<string>())).Returns((IStatement statement, string _) =>
+            statement is BatchStatement batch ? RunBatch(batch) : Run(bound[statement]));
     }
 
     public void Dispose() => cluster.Dispose();
@@ -76,6 +80,16 @@ internal sealed class FakeProfileTables : IDisposable
         rows.GetValueOrDefault(new Key(table, profile, part))?.Values.Select(v => v.Data) ?? [];
 
     public DateTimeOffset SavedAt(string table, Guid profile, Guid part) => rows[new Key(table, profile, part)].Values.Last().SavedAt;
+
+    private async Task<RowSet> RunBatch(BatchStatement batch)
+    {
+        Batches.Add(batch);
+        // the driver does not publish the statements of a batch
+        var queries = typeof(BatchStatement).GetProperty("Queries", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+        foreach (var statement in ((IEnumerable<IStatement>)queries.GetValue(batch)!).Cast<SimpleStatement>())
+            await Run((statement.QueryString, statement.QueryValues));
+        return new RowSet();
+    }
 
     private Task<RowSet> Run((string Cql, object[] Values) statement)
     {

@@ -19,14 +19,15 @@ newest one was read.
 | `PROFILE_CACHE__READ_LEGACY_TABLE` | true | Also reads `hypixel_skyblock_profiles` and copies a row from there when it is newer or the only one. With `false` nothing touches the old table. The service never creates or writes it. |
 
 The version with the highest `lastchange` (newest timestamp inside the profile) wins, as in the old table. It is a
-clustering key, so an incomplete or late response can only add a row behind the newest one. Each write then deletes
-the versions before its own; a row left behind the newest one goes with the next newer write or its TTL. Versions with
-the same `lastchange` are the same row, there the later request to Hypixel wins (write timestamp = time of the request).
+clustering key, so an incomplete or late response can only add a row behind the newest one. Each write deletes the
+versions before its own in the same batch; a row left behind the newest one goes with the next newer write or its TTL.
+Versions with the same `lastchange` are the same row, there the later request to Hypixel wins (write timestamp = time
+of the request).
 
-A row that is served without a refresh is rewritten once it is older than a sixth of the TTL (15 days), together with the
-shared part of the profile. A profile read at least every 75 days therefore stays, also when it did not change or
-Hypixel no longer returns it. A profile nobody read for longer is fetched from Hypixel again on the next request. The
-shared part alone cannot be fetched, a request for it answers 404 until a member is requested.
+A row that is served without a refresh is rewritten once it is older than a sixth of the TTL (15 days). A read of a
+member does the same for the shared part of its profile, by the age of that row. A profile read at least every 75 days
+therefore stays, also when it did not change or Hypixel no longer returns it. A profile nobody read for longer is
+fetched from Hypixel again on the next request. The shared part alone cannot be fetched, a request for it answers 404 until a member is requested.
 
 Table options, set when the service creates the table:
 
@@ -62,7 +63,8 @@ The counters appear after the first stored read or write of a pod.
 
 A rollback to an older image before step 6 reads and writes the old table again and misses what was written since step 2
 until the next refresh. After the next deploy the newer row of both tables wins, so nothing has to be copied, but the
-fallback must be on and step 4 starts again. After step 6 an older image recreates the old table empty.
+fallback must be on and step 4 starts again. Only when both tables have the same `lastchange` does the new table win,
+even if the old one was written later; the next refresh corrects that. After step 6 an older image recreates the old table empty.
 
 ## External CQL PEM migration
 
