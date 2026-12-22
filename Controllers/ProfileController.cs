@@ -42,7 +42,9 @@ namespace Sky.PlayerInfo.Controllers
             Guid.TryParse(userId, out Guid parsedUserId);
             _logger.LogInformation($"Getting profile {parsedProfile} for user {parsedUserId}, maxAge: {maxAge}");
             Response.ContentType = "application/json"; // the header triggers automatic serialization
-            return JsonSerializer.Deserialize<object>(await cacheService.GetProfileJson(parsedUserId, parsedProfile, maxAge));
+            var profile = await cacheService.GetProfileJson(parsedUserId, parsedProfile, maxAge)
+                ?? throw new ProfileNotFoundException(userId);
+            return JsonSerializer.Deserialize<object>(profile);
         }
         [HttpGet]
         [Route("{userId}/{profileId}/museum")]
