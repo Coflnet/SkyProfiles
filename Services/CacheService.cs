@@ -22,6 +22,7 @@ public class CacheService
 {
     private IConfiguration config;
     private IProxyApi proxyApi;
+    private readonly ILogger logger;
     private readonly ProfileStore profiles;
     Table<ActiveProfile> activeProfiles;
     Table<HypixelProfile> hypixelProfiles;
@@ -57,10 +58,25 @@ public class CacheService
 
         museumProfiles = new Table<MuseumProfile>(session, museumMapping, "hypixel_museum");
 
-        museumProfiles.CreateIfNotExists();
-        hypixelProfiles.CreateIfNotExists();
-        activeProfiles.CreateIfNotExists();
-        profiles = new ProfileStore(session, config, logger ?? NullLogger<CacheService>.Instance);
+        this.logger = logger ?? NullLogger<CacheService>.Instance;
+        profiles = new ProfileStore(session, config, this.logger);
+        TryCreate(museumProfiles.Name, museumProfiles.CreateIfNotExists);
+        TryCreate(hypixelProfiles.Name, hypixelProfiles.CreateIfNotExists);
+        TryCreate(activeProfiles.Name, activeProfiles.CreateIfNotExists);
+        TryCreate(ProfileStore.TableName, profiles.CreateTable);
+    }
+
+    /// <summary>A refused CREATE must not stop the service, the table may exist already. Temporary errors still throw, the next request retries.</summary>
+    private void TryCreate(string table, Action create)
+    {
+        try
+        {
+            create();
+        }
+        catch (QueryValidationException e)
+        {
+            logger.LogError(e, "Could not create {Table}", table);
+        }
     }
 
 
@@ -78,6 +94,7 @@ public class CacheService
         var stored = await profiles.Find(profileId, playerId);
         if (stored?.Entry.LastChange > maxAge || playerId == Guid.Empty)
             return await Serve(stored);
+        var requestedAt = DateTimeOffset.UtcNow;
         string response;
         try
         {
@@ -91,10 +108,12 @@ public class CacheService
         // players without SkyBlock data come back as "profiles": null
         if (members?.profiles == null)
             return await Serve(stored);
-        var ownEntries = await SaveMembers(members, playerId);
+        var entries = CreateMemberEntries(members, requestedAt);
+        foreach (var entry in entries)
+            await profiles.Save(entry);
         var generalInfo = JsonSerializer.Deserialize<Root>(response);
-        await SaveGeneralInfo(generalInfo);
-        var selected = generalInfo.profiles.Where(p => p.selected).FirstOrDefault();
+        await SaveGeneralInfo(generalInfo, requestedAt);
+        var selected = generalInfo.profiles.Where(p => p?.selected == true).FirstOrDefault();
         if (selected != null)
         {
             // update active profile user has selected (currently playing on)
@@ -107,9 +126,14 @@ public class CacheService
             if (profileId == Guid.Empty)
                 profileId = Guid.Parse(selected.profile_id);
         }
-        var refreshed = ownEntries.Find(e => e.ProfileId == profileId);
-        return refreshed?.Data ?? await Serve(stored);
+        var refreshed = entries.Find(e => e.ProfileId == profileId && e.Part == playerId);
+        // the stored version is newer when this response was incomplete or a later request overtook it
+        var current = await profiles.Find(profileId, playerId);
+        return refreshed == null || IsNewer(current?.Entry, refreshed) ? await Serve(current) : refreshed.Data;
     }
+
+    private static bool IsNewer(ProfileEntry? stored, ProfileEntry refreshed) =>
+        stored != null && (stored.LastChange, stored.SavedAt).CompareTo((refreshed.LastChange, refreshed.SavedAt)) > 0;
 
     private async Task<string?> Serve(ProfileStore.StoredProfile? stored)
     {
@@ -119,44 +143,38 @@ public class CacheService
         return stored.Entry.Data;
     }
 
-    /// <summary>Stores every member of every profile and returns the entries of <paramref name="playerId"/>.</summary>
-    private async Task<List<ProfileEntry>> SaveMembers(ProfileResponse response, Guid playerId)
-    {
-        var ownEntries = new List<ProfileEntry>();
-        foreach (var profile in response.profiles)
-        {
-            foreach (var member in profile.members)
-            {
-                var entry = CreateEntry(profile.profile_id, Guid.Parse(member.Key), JsonSerializer.Serialize(member.Value));
-                await profiles.Save(entry);
-                if (entry.Part == playerId)
-                    ownEntries.Add(entry);
-            }
-        }
-        return ownEntries;
-    }
+    /// <summary>One entry per usable member, a member without data must not replace what is stored.</summary>
+    private static List<ProfileEntry> CreateMemberEntries(ProfileResponse response, DateTimeOffset requestedAt) => response.profiles
+        .Where(profile => profile?.members != null)
+        .SelectMany(profile => profile.members
+            .Where(member => HasData(member.Value))
+            .Select(member => CreateEntry(profile.profile_id, Guid.Parse(member.Key), JsonSerializer.Serialize(member.Value), requestedAt)))
+        .ToList();
 
-    private async Task SaveGeneralInfo(Root generalInfo)
+    private static bool HasData(object member) =>
+        member is JsonElement { ValueKind: JsonValueKind.Object } json && json.EnumerateObject().Any();
+
+    private async Task SaveGeneralInfo(Root generalInfo, DateTimeOffset requestedAt)
     {
-        foreach (var profile in generalInfo.profiles)
+        foreach (var profile in generalInfo.profiles.Where(p => p?.members != null))
         {
             foreach (var member in profile.members.Keys)
             {
                 var copy = new Member();
-                copy.profile = profile.members[member].profile;
+                copy.profile = profile.members[member]?.profile;
                 profile.members[member] = copy;
             }
-            await profiles.Save(CreateEntry(Guid.Parse(profile.profile_id), Guid.Empty, JsonSerializer.Serialize(profile)));
+            await profiles.Save(CreateEntry(Guid.Parse(profile.profile_id), Guid.Empty, JsonSerializer.Serialize(profile), requestedAt));
         }
     }
 
-    private static ProfileEntry CreateEntry(Guid profileId, Guid part, string data) => new()
+    private static ProfileEntry CreateEntry(Guid profileId, Guid part, string data, DateTimeOffset requestedAt) => new()
     {
         ProfileId = profileId,
         Part = part,
         Data = data,
         LastChange = GetHighestTimestamp(data),
-        SavedAt = DateTimeOffset.UtcNow
+        SavedAt = requestedAt
     };
 
     private static DateTimeOffset GetHighestTimestamp(string playerData)
@@ -269,6 +287,9 @@ public class CacheService
         /// Highest timestamp in the response object
         /// </summary>
         public DateTimeOffset LastChange { get; set; }
+        /// <summary>
+        /// When the data was requested from Hypixel, or the row was last rewritten to keep it
+        /// </summary>
         public DateTimeOffset SavedAt { get; set; }
         /// <summary>
         /// The the uuid of the member or profile (containing  banking, community_upgrades, cute_name)

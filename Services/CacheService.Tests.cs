@@ -117,9 +117,11 @@ public class CacheServiceTests
 
     internal class CachedRows : RowSet
     {
-        public CachedRows(Dictionary<string, object> values)
+        public CachedRows(Dictionary<string, object> values, bool empty = false)
         {
             Columns = values.Select((entry, index) => new CqlColumn { Name = entry.Key, Index = index, Type = entry.Value.GetType() }).ToArray();
+            if (empty)
+                return;
             var row = new Mock<Row>();
             foreach (var column in Columns)
             {

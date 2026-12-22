@@ -1,5 +1,4 @@
 using System;
-using System.Linq;
 using System.Threading.Tasks;
 using Cassandra;
 using Cassandra.Data.Linq;
@@ -12,8 +11,9 @@ using ProfileEntry = Sky.PlayerInfo.Service.CacheService.ProfileEntry;
 namespace Sky.PlayerInfo.Service;
 
 /// <summary>
-/// The last known SkyBlock profile parts: one row per profile and member, overwritten by each refresh and expired when unused.
-/// Replaces the table that kept every version for ever, which is only read while <c>PROFILE_CACHE:READ_LEGACY_TABLE</c> is on.
+/// The last known SkyBlock profile parts. The version with the highest LastChange wins, a write removes the versions before it
+/// and unused rows expire. Replaces the table that kept every version for ever, which is only read while
+/// <c>PROFILE_CACHE:READ_LEGACY_TABLE</c> is on.
 /// </summary>
 internal class ProfileStore
 {
@@ -23,9 +23,12 @@ internal class ProfileStore
     private const int MaxTtlDays = 20 * 365; // Cassandra rejects a longer TTL
     private const int GcGraceSeconds = 10 * 24 * 60 * 60;
 
-    private static readonly Counter LegacyReads = Metrics.CreateCounter(
-        "sky_profiles_legacy_reads_total", "Profile reads that only the legacy table could answer");
+    private static readonly Counter Reads = Metrics.CreateCounter(
+        "sky_profiles_stored_reads_total", "Stored profiles served without a newer answer from Hypixel, by the table that had them", "table");
+    private static readonly Counter Writes = Metrics.CreateCounter(
+        "sky_profiles_stored_writes_total", "Writes to the latest profile table", "result");
 
+    private readonly ISession session;
     private readonly ILogger logger;
     private readonly Table<ProfileEntry> latest;
     private readonly Table<ProfileEntry>? legacy;
@@ -35,107 +38,125 @@ internal class ProfileStore
 
     public ProfileStore(ISession session, IConfiguration config, ILogger logger)
     {
+        this.session = session;
         this.logger = logger;
         ttl = ReadTtl(config);
-        latest = new Table<ProfileEntry>(session, new MappingConfiguration().Define(
-            new Map<ProfileEntry>()
-                .PartitionKey(p => p.ProfileId)
-                .ClusteringKey(p => p.Part)), TableName);
+        latest = CreateMapping(session, TableName);
         if (config.GetValue("PROFILE_CACHE:READ_LEGACY_TABLE", true))
-            legacy = new Table<ProfileEntry>(session, new MappingConfiguration().Define(
-                new Map<ProfileEntry>()
-                    .PartitionKey(p => p.ProfileId)
-                    .ClusteringKey(p => p.Part, SortOrder.Descending)
-                    .ClusteringKey(p => p.LastChange, SortOrder.Descending)), LegacyTableName);
-        CreateTable(session);
+            legacy = CreateMapping(session, LegacyTableName);
     }
 
     /// <summary>An unchanged row that is still read gets rewritten after this time, so it does not expire while in use.</summary>
     private TimeSpan RenewAfter => ttl / 6;
 
+    private int TtlSeconds => (int)ttl.TotalSeconds;
+
+    // LINQ cannot set table options. Leveled: versions are replaced all the time and must go quickly.
+    public void CreateTable() => session.Execute($"CREATE TABLE IF NOT EXISTS {TableName} "
+        + "(ProfileId uuid, Part uuid, LastChange timestamp, SavedAt timestamp, Data text, PRIMARY KEY (ProfileId, Part, LastChange)) "
+        + "WITH CLUSTERING ORDER BY (Part DESC, LastChange DESC) "
+        + $"AND default_time_to_live = {TtlSeconds} AND gc_grace_seconds = {GcGraceSeconds} "
+        + "AND compaction = {'class': 'LeveledCompactionStrategy'}");
+
+    /// <summary>The newest version. The legacy table only wins with a newer one, which it has before the copy and after a rollback.</summary>
     public async Task<StoredProfile?> Find(Guid profileId, Guid part)
     {
-        var entry = await ReadFirst(latest.Where(p => p.ProfileId == profileId && p.Part == part));
-        if (entry != null)
-            return new StoredProfile(entry, false);
-        if (legacy == null)
-            return null;
-        // old rows can carry timestamps from the future, which would never count as outdated
-        var nowSafe = DateTimeOffset.UtcNow.AddHours(1);
-        var old = await ReadFirst(legacy.Where(p => p.ProfileId == profileId && p.Part == part && p.LastChange < nowSafe));
-        return old == null ? null : new StoredProfile(old, true);
+        var entry = await ReadNewest(latest, profileId, part);
+        var old = legacy == null ? null : await ReadNewest(legacy, profileId, part);
+        if (old != null && (entry == null || old.LastChange > entry.LastChange))
+            return new StoredProfile(old, true);
+        return entry == null ? null : new StoredProfile(entry, false);
     }
 
+    /// <summary>Stores a version and removes the ones before it. A newer version that is already stored stays the winner.</summary>
     public async Task Save(ProfileEntry entry)
     {
         try
         {
             await Insert(entry, entry.SavedAt);
+            await DeleteVersionsBefore(entry);
         }
         catch (QueryValidationException e)
         {
+            Writes.WithLabels("failed").Inc();
             logger.LogError(e, "{Table} rejected a profile write, serving without storing it", TableName);
         }
     }
 
-    /// <summary>Call for a stored row that gets served as is: copies it from the legacy table or renews it when it is due.</summary>
+    /// <summary>
+    /// Call for a stored row that gets served as is: copies it from the legacy table or renews it when it is due.
+    /// The shared part follows its members, it is written by their refresh and could otherwise expire before them.
+    /// </summary>
     public async Task KeepAvailable(StoredProfile stored)
     {
-        var entry = stored.Entry;
-        if (stored.IsLegacy)
-            LegacyReads.Inc();
-        else if (entry.SavedAt > DateTimeOffset.UtcNow - RenewAfter)
+        Reads.WithLabels(stored.IsLegacy ? "legacy" : "latest").Inc();
+        if (!IsWriteDue(stored))
             return;
-        // These write times lose against any refresh that happens at the same time.
-        var writtenAt = stored.IsLegacy ? DateTimeOffset.UnixEpoch : entry.SavedAt.AddMilliseconds(1);
-        entry.SavedAt = DateTimeOffset.UtcNow;
         try
         {
-            await Insert(entry, writtenAt);
+            await Rewrite(stored);
+            if (stored.Entry.Part == Guid.Empty)
+                return;
+            var shared = await Find(stored.Entry.ProfileId, Guid.Empty);
+            if (shared != null)
+                await Rewrite(shared);
         }
         catch (Exception e)
         {
-            logger.LogError(e, "Could not keep profile {Profile} in {Table}", entry.ProfileId, TableName);
+            Writes.WithLabels("failed").Inc();
+            logger.LogError(e, "Could not keep profile {Profile} in {Table}", stored.Entry.ProfileId, TableName);
         }
     }
 
-    private Task Insert(ProfileEntry entry, DateTimeOffset writtenAt)
+    private bool IsWriteDue(StoredProfile stored) => stored.IsLegacy || stored.Entry.SavedAt < DateTimeOffset.UtcNow - RenewAfter;
+
+    private Task Rewrite(StoredProfile stored)
+    {
+        var entry = stored.Entry;
+        // These write times lose against a refresh of the same version that happens at the same time.
+        var writtenAt = stored.IsLegacy ? DateTimeOffset.UnixEpoch : entry.SavedAt.AddMilliseconds(1);
+        entry.SavedAt = DateTimeOffset.UtcNow;
+        return Insert(entry, writtenAt);
+    }
+
+    private async Task Insert(ProfileEntry entry, DateTimeOffset writtenAt)
     {
         var insert = latest.Insert(entry);
-        insert.SetTTL((int)ttl.TotalSeconds);
+        insert.SetTTL(TtlSeconds);
         insert.SetTimestamp(writtenAt);
-        return insert.ExecuteAsync();
+        await insert.ExecuteAsync();
+        Writes.WithLabels("stored").Inc();
+    }
+
+    private Task DeleteVersionsBefore(ProfileEntry entry)
+    {
+        var (profileId, part, lastChange) = (entry.ProfileId, entry.Part, entry.LastChange);
+        var delete = latest.Where(p => p.ProfileId == profileId && p.Part == part && p.LastChange < lastChange).Delete();
+        delete.SetTimestamp(entry.SavedAt);
+        return delete.ExecuteAsync();
     }
 
     /// <summary>A missing or unusable table reads as empty, the profile then comes from the next source.</summary>
-    private async Task<ProfileEntry?> ReadFirst(CqlQuery<ProfileEntry> query)
+    private async Task<ProfileEntry?> ReadNewest(Table<ProfileEntry> table, Guid profileId, Guid part)
     {
+        // old rows can carry timestamps from the future, which would never count as outdated
+        var nowSafe = DateTimeOffset.UtcNow.AddHours(1);
         try
         {
-            return await query.FirstOrDefault().ExecuteAsync();
+            return await table.Where(p => p.ProfileId == profileId && p.Part == part && p.LastChange < nowSafe).FirstOrDefault().ExecuteAsync();
         }
         catch (QueryValidationException e)
         {
-            logger.LogError(e, "Profile read rejected: {Query}", query);
+            logger.LogError(e, "Profile read from {Table} rejected", table.Name);
             return null;
         }
     }
 
-    private void CreateTable(ISession session)
-    {
-        try
-        {
-            // LINQ cannot set table options. Leveled: rows are overwritten in place and read by key, so replaced versions must go quickly.
-            session.Execute($"CREATE TABLE IF NOT EXISTS {TableName} "
-                + "(ProfileId uuid, Part uuid, LastChange timestamp, SavedAt timestamp, Data text, PRIMARY KEY (ProfileId, Part)) "
-                + $"WITH default_time_to_live = {(int)ttl.TotalSeconds} AND gc_grace_seconds = {GcGraceSeconds} "
-                + "AND compaction = {'class': 'LeveledCompactionStrategy'}");
-        }
-        catch (QueryValidationException e)
-        {
-            logger.LogError(e, "Could not create {Table}, profiles are not stored until it exists", TableName);
-        }
-    }
+    private static Table<ProfileEntry> CreateMapping(ISession session, string name) => new(session, new MappingConfiguration().Define(
+        new Map<ProfileEntry>()
+            .PartitionKey(p => p.ProfileId)
+            .ClusteringKey(p => p.Part, SortOrder.Descending)
+            .ClusteringKey(p => p.LastChange, SortOrder.Descending)), name);
 
     private TimeSpan ReadTtl(IConfiguration config)
     {
