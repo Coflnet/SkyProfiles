@@ -115,7 +115,7 @@ public class CacheServiceTests
         (await cache.GetProfileJson(player, Guid.Empty, DateTimeOffset.UtcNow)).Should().BeNull();
     }
 
-    private class CachedRows : RowSet
+    internal class CachedRows : RowSet
     {
         public CachedRows(Dictionary<string, object> values)
         {

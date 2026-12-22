@@ -14,29 +14,23 @@ using Coflnet.Sky.Core;
 using Coflnet.Sky.PlayerInfo.Models.Hypixel;
 using Coflnet.Sky.Proxy.Client.Api;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Sky.PlayerInfo.Service;
 public class CacheService
 {
     private IConfiguration config;
     private IProxyApi proxyApi;
-    Table<ProfileEntry> profiles;
+    private readonly ProfileStore profiles;
     Table<ActiveProfile> activeProfiles;
     Table<HypixelProfile> hypixelProfiles;
     Table<MuseumProfile> museumProfiles;
 
-    public CacheService(IConfiguration config, IProxyApi proxyApi, ISession session)
+    public CacheService(IConfiguration config, IProxyApi proxyApi, ISession session, ILogger<CacheService>? logger = null)
     {
         this.config = config;
         this.proxyApi = proxyApi;
-
-        var mapping = new MappingConfiguration().Define(
-                new Map<ProfileEntry>()
-                .PartitionKey(p => p.ProfileId)
-                .ClusteringKey(p => p.Part, SortOrder.Descending)
-                .ClusteringKey(p => p.LastChange, SortOrder.Descending));
-
-        profiles = new Table<ProfileEntry>(session, mapping, "hypixel_skyblock_profiles");
 
         var activeMapping = new MappingConfiguration().Define(
                 new Map<ActiveProfile>()
@@ -66,7 +60,7 @@ public class CacheService
         museumProfiles.CreateIfNotExists();
         hypixelProfiles.CreateIfNotExists();
         activeProfiles.CreateIfNotExists();
-        profiles.CreateIfNotExists();
+        profiles = new ProfileStore(session, config, logger ?? NullLogger<CacheService>.Instance);
     }
 
 
@@ -81,83 +75,89 @@ public class CacheService
                 Console.WriteLine($"Using active profile {profileId}");
             }
         }
-        var nowSafe = DateTimeOffset.UtcNow.AddHours(1);
-        var entry = await profiles.Where(p => p.ProfileId == profileId && p.Part == playerId && p.LastChange < nowSafe).FirstOrDefault().ExecuteAsync();
-        if (entry == null || entry.LastChange <= maxAge)
+        var stored = await profiles.Find(profileId, playerId);
+        if (stored?.Entry.LastChange > maxAge || playerId == Guid.Empty)
+            return await Serve(stored);
+        string response;
+        try
         {
-            if (playerId == Guid.Empty)
-            {
-                return entry?.Data;
-            }
-            string response;
-            try
-            {
-                response = await GetResponseForPlayer(playerId.ToString());
-            }
-            catch when (entry != null)
-            {
-                return entry.Data;
-            }
-            var members = JsonSerializer.Deserialize<ProfileResponse>(response);
-            // players without SkyBlock data come back as "profiles": null
-            if (members?.profiles == null)
-                return entry?.Data;
-            foreach (var profile in members.profiles)
-            {
-                foreach (var member in profile.members)
-                {
-                    var playerData = JsonSerializer.Serialize(member.Value);
-                    DateTimeOffset lastChange = GetHighestTimestamp(playerData);
-                    var playerProfile = new ProfileEntry()
-                    {
-                        ProfileId = profile.profile_id,
-                        Part = Guid.Parse(member.Key),
-                        Data = playerData,
-                        LastChange = lastChange,
-                        SavedAt = DateTime.UtcNow
-                    };
-                    await profiles.Insert(playerProfile).ExecuteAsync();
-                }
-            }
-            var generalInfo = JsonSerializer.Deserialize<Root>(response);
-            foreach (var profile in generalInfo.profiles)
-            {
-                foreach (var member in profile.members.Keys)
-                {
-                    var copy = new Member();
-                    copy.profile = profile.members[member].profile;
-                    profile.members[member] = copy;
-                }
-                var serializedProfile = JsonSerializer.Serialize(profile);
-                var overallEntry = new ProfileEntry()
-                {
-                    ProfileId = Guid.Parse(profile.profile_id),
-                    Part = Guid.Empty,
-                    Data = serializedProfile,
-                    LastChange = GetHighestTimestamp(serializedProfile),
-                    SavedAt = DateTime.UtcNow
-                };
-                await profiles.Insert(overallEntry).ExecuteAsync();
-            }
-            var selected = generalInfo.profiles.Where(p => p.selected).FirstOrDefault();
-            if (selected != null)
-            {
-                // update active profile user has selected (currently playing on)
-                await activeProfiles.Insert(new ActiveProfile()
-                {
-                    PlayerId = playerId,
-                    ProfileId = Guid.Parse(selected.profile_id),
-                    LastChange = DateTime.UtcNow
-                }).ExecuteAsync();
-                if (profileId == Guid.Empty)
-                {
-                    profileId = Guid.Parse(selected.profile_id);
-                }
-            }
-            entry = await profiles.Where(p => p.ProfileId == profileId && p.Part == playerId && p.LastChange < nowSafe).FirstOrDefault().ExecuteAsync();
+            response = await GetResponseForPlayer(playerId.ToString());
         }
-        return entry?.Data;
+        catch when (stored != null)
+        {
+            return await Serve(stored);
+        }
+        var members = JsonSerializer.Deserialize<ProfileResponse>(response);
+        // players without SkyBlock data come back as "profiles": null
+        if (members?.profiles == null)
+            return await Serve(stored);
+        var ownEntries = await SaveMembers(members, playerId);
+        var generalInfo = JsonSerializer.Deserialize<Root>(response);
+        await SaveGeneralInfo(generalInfo);
+        var selected = generalInfo.profiles.Where(p => p.selected).FirstOrDefault();
+        if (selected != null)
+        {
+            // update active profile user has selected (currently playing on)
+            await activeProfiles.Insert(new ActiveProfile()
+            {
+                PlayerId = playerId,
+                ProfileId = Guid.Parse(selected.profile_id),
+                LastChange = DateTime.UtcNow
+            }).ExecuteAsync();
+            if (profileId == Guid.Empty)
+                profileId = Guid.Parse(selected.profile_id);
+        }
+        var refreshed = ownEntries.Find(e => e.ProfileId == profileId);
+        return refreshed?.Data ?? await Serve(stored);
     }
+
+    private async Task<string?> Serve(ProfileStore.StoredProfile? stored)
+    {
+        if (stored == null)
+            return null;
+        await profiles.KeepAvailable(stored);
+        return stored.Entry.Data;
+    }
+
+    /// <summary>Stores every member of every profile and returns the entries of <paramref name="playerId"/>.</summary>
+    private async Task<List<ProfileEntry>> SaveMembers(ProfileResponse response, Guid playerId)
+    {
+        var ownEntries = new List<ProfileEntry>();
+        foreach (var profile in response.profiles)
+        {
+            foreach (var member in profile.members)
+            {
+                var entry = CreateEntry(profile.profile_id, Guid.Parse(member.Key), JsonSerializer.Serialize(member.Value));
+                await profiles.Save(entry);
+                if (entry.Part == playerId)
+                    ownEntries.Add(entry);
+            }
+        }
+        return ownEntries;
+    }
+
+    private async Task SaveGeneralInfo(Root generalInfo)
+    {
+        foreach (var profile in generalInfo.profiles)
+        {
+            foreach (var member in profile.members.Keys)
+            {
+                var copy = new Member();
+                copy.profile = profile.members[member].profile;
+                profile.members[member] = copy;
+            }
+            await profiles.Save(CreateEntry(Guid.Parse(profile.profile_id), Guid.Empty, JsonSerializer.Serialize(profile)));
+        }
+    }
+
+    private static ProfileEntry CreateEntry(Guid profileId, Guid part, string data) => new()
+    {
+        ProfileId = profileId,
+        Part = part,
+        Data = data,
+        LastChange = GetHighestTimestamp(data),
+        SavedAt = DateTimeOffset.UtcNow
+    };
 
     private static DateTimeOffset GetHighestTimestamp(string playerData)
     {
