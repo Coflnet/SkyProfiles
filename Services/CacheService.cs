@@ -116,7 +116,7 @@ public class CacheService
                         LastChange = lastChange,
                         SavedAt = DateTime.UtcNow
                     };
-                    await profiles.Insert(playerProfile).ExecuteAsync();
+                    await SaveProfile(playerProfile);
                 }
             }
             var generalInfo = JsonSerializer.Deserialize<Root>(response);
@@ -137,7 +137,7 @@ public class CacheService
                     LastChange = GetHighestTimestamp(serializedProfile),
                     SavedAt = DateTime.UtcNow
                 };
-                await profiles.Insert(overallEntry).ExecuteAsync();
+                await SaveProfile(overallEntry);
             }
             var selected = generalInfo.profiles.Where(p => p.selected).FirstOrDefault();
             if (selected != null)
@@ -157,6 +157,13 @@ public class CacheService
             entry = await profiles.Where(p => p.ProfileId == profileId && p.Part == playerId && p.LastChange < nowSafe).FirstOrDefault().ExecuteAsync();
         }
         return entry?.Data;
+    }
+
+    /// <summary>Stores a version and removes the older ones, only the latest is ever read</summary>
+    private async Task SaveProfile(ProfileEntry entry)
+    {
+        await profiles.Insert(entry).ExecuteAsync();
+        await profiles.Where(p => p.ProfileId == entry.ProfileId && p.Part == entry.Part && p.LastChange < entry.LastChange).Delete().ExecuteAsync();
     }
 
     private static DateTimeOffset GetHighestTimestamp(string playerData)

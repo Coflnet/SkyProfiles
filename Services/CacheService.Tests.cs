@@ -115,6 +115,44 @@ public class CacheServiceTests
         (await cache.GetProfileJson(player, Guid.Empty, DateTimeOffset.UtcNow)).Should().BeNull();
     }
 
+    [Test]
+    public async Task RefreshKeepsOnlyTheLatestVersionOfAProfile()
+    {
+        using var cluster = Cluster.Builder().AddContactPoint("127.0.0.1").Build();
+        var clusterMock = new Mock<ICluster>();
+        clusterMock.SetupGet(c => c.Configuration).Returns(cluster.Configuration);
+        clusterMock.SetupGet(c => c.Metadata).Throws(new AlreadyExistsException("cache_test", "profiles"));
+        var session = new Mock<ISession>();
+        session.SetupGet(s => s.Cluster).Returns(clusterMock.Object);
+        session.SetupGet(s => s.Keyspace).Returns("cache_test");
+        session.Setup(s => s.Execute(It.IsAny<IStatement>())).Returns(() => new RowSet());
+        var bound = new List<(string query, object[] values)>();
+        session.Setup(s => s.PrepareAsync(It.IsAny<string>())).Returns((string query) =>
+        {
+            var prepared = new Mock<PreparedStatement>();
+            prepared.Setup(p => p.Bind(It.IsAny<object[]>())).Returns((object[] values) =>
+            {
+                bound.Add((query, values));
+                return new BoundStatement();
+            });
+            return Task.FromResult(prepared.Object);
+        });
+        session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>(), It.IsAny<string>())).Returns(Task.FromResult(new RowSet()));
+        var changedAt = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeMilliseconds();
+        var proxy = new Mock<IProxyApi>();
+        proxy.Setup(p => p.ProxyHypixelGetAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync($"{{\"success\":true,\"profiles\":[{{\"profile_id\":\"{profile}\",\"members\":{{\"{player:n}\":{{\"last_save\":{changedAt}}}}}}}]}}");
+        var cache = new CacheService(new ConfigurationBuilder().Build(), proxy.Object, session.Object);
+
+        await cache.GetProfileJson(player, profile, DateTimeOffset.UtcNow);
+
+        var deletes = bound.Where(b => b.query.StartsWith("DELETE")).ToList();
+        deletes.Should().HaveCount(2, "the member and the shared part are stored");
+        deletes.Should().OnlyContain(d => Regex.IsMatch(d.query, "LastChange\"? < \\?"), "the version just stored has to stay");
+        deletes[0].values.Should().Equal(profile, player, DateTimeOffset.FromUnixTimeMilliseconds(changedAt));
+        bound.Count(b => b.query.StartsWith("INSERT INTO hypixel_skyblock_profiles")).Should().Be(2);
+    }
+
     private class CachedRows : RowSet
     {
         public CachedRows(Dictionary<string, object> values)
