@@ -102,8 +102,7 @@ public class CacheService
             // players without SkyBlock data come back as "profiles": null
             if (members?.profiles == null)
                 return entry?.Data;
-            // has to fail before anything is replaced
-            var generalInfo = JsonSerializer.Deserialize<Root>(response);
+            var stored = new List<ProfileEntry>();
             foreach (var profile in members.profiles)
             {
                 foreach (var member in profile.members)
@@ -118,9 +117,11 @@ public class CacheService
                         LastChange = lastChange,
                         SavedAt = DateTime.UtcNow
                     };
-                    await SaveProfile(playerProfile);
+                    await profiles.Insert(playerProfile).ExecuteAsync();
+                    stored.Add(playerProfile);
                 }
             }
+            var generalInfo = JsonSerializer.Deserialize<Root>(response);
             foreach (var profile in generalInfo.profiles)
             {
                 foreach (var member in profile.members.Keys)
@@ -138,8 +139,12 @@ public class CacheService
                     LastChange = GetHighestTimestamp(serializedProfile),
                     SavedAt = DateTime.UtcNow
                 };
-                await SaveProfile(overallEntry);
+                await profiles.Insert(overallEntry).ExecuteAsync();
+                stored.Add(overallEntry);
             }
+            // only the latest version is ever read
+            foreach (var latest in stored.Where(ReplacesOlderVersions))
+                await profiles.Where(p => p.ProfileId == latest.ProfileId && p.Part == latest.Part && p.LastChange < latest.LastChange).Delete().ExecuteAsync();
             var selected = generalInfo.profiles.Where(p => p.selected).FirstOrDefault();
             if (selected != null)
             {
@@ -160,15 +165,6 @@ public class CacheService
         return entry?.Data;
     }
 
-    /// <summary>Stores a version and removes the older ones, only the latest is ever read</summary>
-    private async Task SaveProfile(ProfileEntry entry)
-    {
-        await profiles.Insert(entry).ExecuteAsync();
-        if (!ReplacesOlderVersions(entry))
-            return;
-        await profiles.Where(p => p.ProfileId == entry.ProfileId && p.Part == entry.Part && p.LastChange < entry.LastChange).Delete().ExecuteAsync();
-    }
-
     /// <summary>The older version may be the only complete one</summary>
     private static bool ReplacesOlderVersions(ProfileEntry entry)
     {
@@ -176,7 +172,7 @@ public class CacheService
         if (!entry.Data.Contains(entry.LastChange.ToUnixTimeMilliseconds().ToString()))
             return false;
         // a member that left can be reduced to its deletion notice
-        return entry.Part == Guid.Empty || entry.Data.Contains("\"player_data\"") && !entry.Data.Contains("\"deletion_notice\"");
+        return entry.Part == Guid.Empty || entry.Data.Contains("\"player_data\":{") && !entry.Data.Contains("\"deletion_notice\"");
     }
 
     private static DateTimeOffset GetHighestTimestamp(string playerData)

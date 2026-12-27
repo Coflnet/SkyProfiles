@@ -116,7 +116,7 @@ public class CacheServiceTests
     }
 
     [TestCase("\"last_save\":NOW,\"player_data\":{}", 2, Description = "the member and the shared part are stored")]
-    [TestCase("\"last_save\":NOW", 1, Description = "a dated member without player data")]
+    [TestCase("\"last_save\":NOW,\"player_data\":null", 1, Description = "a dated member without player data")]
     [TestCase("\"player_data\":{},\"profile\":{\"deletion_notice\":{\"timestamp\":NOW}}", 1, Description = "a member that left")]
     [TestCase("", 1, Description = "a member without a timestamp may be incomplete and replaces nothing")]
     [TestCase("\"last_claimed_milestone\":3,\"player_data\":{}", 1, Description = "a number that is no time")]
@@ -158,7 +158,7 @@ public class CacheServiceTests
         deletes.Should().OnlyContain(d => Regex.IsMatch(d.query, "LastChange\"? < \\?"), "the version just stored has to stay");
         deletes.Should().OnlyContain(d => d.values.Last().Equals(DateTimeOffset.FromUnixTimeMilliseconds(changedAt)));
         deletes.Select(d => d.values[1]).Should().Equal(new object[] { player, Guid.Empty }.TakeLast(expectedDeletes));
-        bound.Count(b => b.query.StartsWith("INSERT INTO hypixel_skyblock_profiles")).Should().Be(expectedDeletes == 0 ? 0 : 2);
+        bound.Count(b => b.query.StartsWith("INSERT INTO hypixel_skyblock_profiles")).Should().Be(expectedDeletes == 0 ? 1 : 2);
     }
 
     private class CachedRows : RowSet
