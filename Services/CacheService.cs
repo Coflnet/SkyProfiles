@@ -163,12 +163,17 @@ public class CacheService
     private async Task SaveProfile(ProfileEntry entry)
     {
         await profiles.Insert(entry).ExecuteAsync();
+        // without a timestamp LastChange is made up and the older version may be the only complete one
+        if (!Timestamps.IsMatch(entry.Data))
+            return;
         await profiles.Where(p => p.ProfileId == entry.ProfileId && p.Part == entry.Part && p.LastChange < entry.LastChange).Delete().ExecuteAsync();
     }
 
+    private static readonly Regex Timestamps = new("\"(?:timestamp|last_[a-zA-Z_]+|completed_at|created_at)\"\\s*:\\s*(\\d+)");
+
     private static DateTimeOffset GetHighestTimestamp(string playerData)
     {
-        var timestamps = Regex.Matches(playerData, "\"(?:timestamp|last_[a-zA-Z_]+|completed_at|created_at)\"\\s*:\\s*(\\d+)").Select(t => long.Parse(t.Groups[1].Value));
+        var timestamps = Timestamps.Matches(playerData).Select(t => long.Parse(t.Groups[1].Value));
         var minimumTime = new DateTimeOffset(DateTime.UtcNow.AddDays(-10).Date.RoundDown(TimeSpan.FromDays(30))).ToUnixTimeMilliseconds();
         var lastChange = DateTimeOffset.FromUnixTimeMilliseconds(timestamps.DefaultIfEmpty(0).Append(minimumTime).Where(t => t <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).Max());
         return lastChange;
