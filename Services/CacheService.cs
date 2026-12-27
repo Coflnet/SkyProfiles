@@ -164,10 +164,19 @@ public class CacheService
     private async Task SaveProfile(ProfileEntry entry)
     {
         await profiles.Insert(entry).ExecuteAsync();
-        // a LastChange that isn't in the data is made up, the older version may be the only complete one
-        if (!entry.Data.Contains(entry.LastChange.ToUnixTimeMilliseconds().ToString()))
+        if (!ReplacesOlderVersions(entry))
             return;
         await profiles.Where(p => p.ProfileId == entry.ProfileId && p.Part == entry.Part && p.LastChange < entry.LastChange).Delete().ExecuteAsync();
+    }
+
+    /// <summary>The older version may be the only complete one</summary>
+    private static bool ReplacesOlderVersions(ProfileEntry entry)
+    {
+        // a LastChange that isn't in the data is made up
+        if (!entry.Data.Contains(entry.LastChange.ToUnixTimeMilliseconds().ToString()))
+            return false;
+        // a member that left can be reduced to its deletion notice
+        return entry.Part == Guid.Empty || entry.Data.Contains("\"player_data\"") && !entry.Data.Contains("\"deletion_notice\"");
     }
 
     private static DateTimeOffset GetHighestTimestamp(string playerData)

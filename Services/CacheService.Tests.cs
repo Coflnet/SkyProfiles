@@ -115,10 +115,12 @@ public class CacheServiceTests
         (await cache.GetProfileJson(player, Guid.Empty, DateTimeOffset.UtcNow)).Should().BeNull();
     }
 
-    [TestCase("\"last_save\":NOW", 2, Description = "the member and the shared part are stored")]
+    [TestCase("\"last_save\":NOW,\"player_data\":{}", 2, Description = "the member and the shared part are stored")]
+    [TestCase("\"last_save\":NOW", 1, Description = "a dated member without player data")]
+    [TestCase("\"player_data\":{},\"profile\":{\"deletion_notice\":{\"timestamp\":NOW}}", 1, Description = "a member that left")]
     [TestCase("", 1, Description = "a member without a timestamp may be incomplete and replaces nothing")]
-    [TestCase("\"last_claimed_milestone\":3", 1, Description = "a number that is no time")]
-    [TestCase("\"last_save\":99999999999999", 1, Description = "a time in the future is not used")]
+    [TestCase("\"last_claimed_milestone\":3,\"player_data\":{}", 1, Description = "a number that is no time")]
+    [TestCase("\"last_save\":99999999999999,\"player_data\":{}", 1, Description = "a time in the future is not used")]
     [TestCase("\"last_save\":NOW,\"player_data\":\"broken\"", 0, Description = "an unreadable response replaces nothing")]
     public async Task RefreshKeepsOnlyTheLatestVersionOfAProfile(string memberData, int expectedDeletes)
     {
