@@ -102,6 +102,8 @@ public class CacheService
             // players without SkyBlock data come back as "profiles": null
             if (members?.profiles == null)
                 return entry?.Data;
+            // has to fail before anything is replaced
+            var generalInfo = JsonSerializer.Deserialize<Root>(response);
             foreach (var profile in members.profiles)
             {
                 foreach (var member in profile.members)
@@ -119,7 +121,6 @@ public class CacheService
                     await SaveProfile(playerProfile);
                 }
             }
-            var generalInfo = JsonSerializer.Deserialize<Root>(response);
             foreach (var profile in generalInfo.profiles)
             {
                 foreach (var member in profile.members.Keys)
@@ -163,17 +164,15 @@ public class CacheService
     private async Task SaveProfile(ProfileEntry entry)
     {
         await profiles.Insert(entry).ExecuteAsync();
-        // without a timestamp LastChange is made up and the older version may be the only complete one
-        if (!Timestamps.IsMatch(entry.Data))
+        // a LastChange that isn't in the data is made up, the older version may be the only complete one
+        if (!entry.Data.Contains(entry.LastChange.ToUnixTimeMilliseconds().ToString()))
             return;
         await profiles.Where(p => p.ProfileId == entry.ProfileId && p.Part == entry.Part && p.LastChange < entry.LastChange).Delete().ExecuteAsync();
     }
 
-    private static readonly Regex Timestamps = new("\"(?:timestamp|last_[a-zA-Z_]+|completed_at|created_at)\"\\s*:\\s*(\\d+)");
-
     private static DateTimeOffset GetHighestTimestamp(string playerData)
     {
-        var timestamps = Timestamps.Matches(playerData).Select(t => long.Parse(t.Groups[1].Value));
+        var timestamps = Regex.Matches(playerData, "\"(?:timestamp|last_[a-zA-Z_]+|completed_at|created_at)\"\\s*:\\s*(\\d+)").Select(t => long.Parse(t.Groups[1].Value));
         var minimumTime = new DateTimeOffset(DateTime.UtcNow.AddDays(-10).Date.RoundDown(TimeSpan.FromDays(30))).ToUnixTimeMilliseconds();
         var lastChange = DateTimeOffset.FromUnixTimeMilliseconds(timestamps.DefaultIfEmpty(0).Append(minimumTime).Where(t => t <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).Max());
         return lastChange;

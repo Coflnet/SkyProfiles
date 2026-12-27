@@ -115,9 +115,12 @@ public class CacheServiceTests
         (await cache.GetProfileJson(player, Guid.Empty, DateTimeOffset.UtcNow)).Should().BeNull();
     }
 
-    [TestCase(true, 2, Description = "the member and the shared part are stored")]
-    [TestCase(false, 1, Description = "a member without a timestamp may be incomplete and replaces nothing")]
-    public async Task RefreshKeepsOnlyTheLatestVersionOfAProfile(bool hasTimestamp, int expectedDeletes)
+    [TestCase("\"last_save\":NOW", 2, Description = "the member and the shared part are stored")]
+    [TestCase("", 1, Description = "a member without a timestamp may be incomplete and replaces nothing")]
+    [TestCase("\"last_claimed_milestone\":3", 1, Description = "a number that is no time")]
+    [TestCase("\"last_save\":99999999999999", 1, Description = "a time in the future is not used")]
+    [TestCase("\"last_save\":NOW,\"player_data\":\"broken\"", 0, Description = "an unreadable response replaces nothing")]
+    public async Task RefreshKeepsOnlyTheLatestVersionOfAProfile(string memberData, int expectedDeletes)
     {
         using var cluster = Cluster.Builder().AddContactPoint("127.0.0.1").Build();
         var clusterMock = new Mock<ICluster>();
@@ -142,16 +145,18 @@ public class CacheServiceTests
         var changedAt = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeMilliseconds();
         var proxy = new Mock<IProxyApi>();
         proxy.Setup(p => p.ProxyHypixelGetAsync(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync($"{{\"success\":true,\"profiles\":[{{\"profile_id\":\"{profile}\",\"members\":{{\"{player:n}\":{{{(hasTimestamp ? $"\"last_save\":{changedAt}" : "")}}}}},\"created_at\":{changedAt}}}]}}");
+            .ReturnsAsync($"{{\"success\":true,\"profiles\":[{{\"profile_id\":\"{profile}\",\"members\":{{\"{player:n}\":{{{memberData.Replace("NOW", changedAt.ToString())}}}}},\"created_at\":{changedAt}}}]}}");
         var cache = new CacheService(new ConfigurationBuilder().Build(), proxy.Object, session.Object);
 
-        await cache.GetProfileJson(player, profile, DateTimeOffset.UtcNow);
+        try { await cache.GetProfileJson(player, profile, DateTimeOffset.UtcNow); }
+        catch (System.Text.Json.JsonException) when (expectedDeletes == 0) { }
 
         var deletes = bound.Where(b => b.query.StartsWith("DELETE")).ToList();
         deletes.Should().HaveCount(expectedDeletes);
         deletes.Should().OnlyContain(d => Regex.IsMatch(d.query, "LastChange\"? < \\?"), "the version just stored has to stay");
-        deletes[0].values.Should().Equal(profile, hasTimestamp ? player : Guid.Empty, DateTimeOffset.FromUnixTimeMilliseconds(changedAt));
-        bound.Count(b => b.query.StartsWith("INSERT INTO hypixel_skyblock_profiles")).Should().Be(2);
+        deletes.Should().OnlyContain(d => d.values.Last().Equals(DateTimeOffset.FromUnixTimeMilliseconds(changedAt)));
+        deletes.Select(d => d.values[1]).Should().Equal(new object[] { player, Guid.Empty }.TakeLast(expectedDeletes));
+        bound.Count(b => b.query.StartsWith("INSERT INTO hypixel_skyblock_profiles")).Should().Be(expectedDeletes == 0 ? 0 : 2);
     }
 
     private class CachedRows : RowSet
