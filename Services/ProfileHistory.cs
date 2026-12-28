@@ -22,7 +22,7 @@ public record ProfileVersion(DateTimeOffset LastChange, DateTimeOffset SavedAt, 
         && Pieces.Zip(other.Pieces).All(p => p.First.Gzipped == p.Second.Gzipped && p.First.Bytes.AsSpan().SequenceEqual(p.Second.Bytes));
 }
 
-/// <summary>Binary format of the versions of one member and year, compressed together</summary>
+/// <summary>Binary format of the versions of one member and quarter, compressed together</summary>
 public static class HistoryBlock
 {
     private const byte Format = 1;
@@ -131,30 +131,35 @@ public static class HistoryBlock
 }
 
 /// <summary>
-/// Moves old profile versions into one compressed block per member and year.
-/// Run only one instance at a time, two could overwrite each others blocks.
+/// Moves old profile versions into one compressed block per member and quarter
 /// </summary>
-public class ProfileHistory(ISession session, double maxMbPerSecond = 0)
+public class ProfileHistory(ISession session, double maxMbPerSecond = 1000)
 {
     private const string Profiles = "hypixel_skyblock_profiles";
     private const string History = "hypixel_skyblock_profile_history";
-    private const string SelectRows = $"SELECT part, lastchange, savedat, data, writetime(data) FROM {Profiles} WHERE profileid = ?";
+    // a block needs about ten times its JSON as memory, larger quarters stay in the table and are reported
+    private const int MaxBlockChars = 300_000_000;
 
-    private record StoredRow(Guid Part, DateTimeOffset LastChange, DateTimeOffset SavedAt, string Data, long WriteTime);
+    private record StoredRow(Guid Part, DateTimeOffset LastChange, DateTimeOffset? SavedAt)
+    {
+        public int Quarter => SavedAt!.Value.UtcDateTime.Year * 10 + (SavedAt.Value.UtcDateTime.Month + 2) / 3;
+    }
 
     /// <summary>Entry point of <c>move-history [--delete] [--max-mb-per-second N] [--from-token T]</c></summary>
     public static async Task<int> Run(ISession session, string[] args)
     {
         string Option(string name) => args.SkipWhile(a => a != name).Skip(1).FirstOrDefault() ?? "";
-        var rate = args.Contains("--max-mb-per-second") ? double.Parse(Option("--max-mb-per-second"), System.Globalization.CultureInfo.InvariantCulture) : 0;
+        var rate = args.Contains("--max-mb-per-second") ? double.Parse(Option("--max-mb-per-second"), System.Globalization.CultureInfo.InvariantCulture) : 5;
         var fromToken = args.Contains("--from-token") ? long.Parse(Option("--from-token")) : long.MinValue;
+        // otherwise cut off inventories can pass as complete ones
+        AppContext.SetSwitch("System.IO.Compression.UseStrictValidation", true);
         var history = new ProfileHistory(session, rate);
         await history.CreateTable();
         return await history.MoveAll(args.Contains("--delete"), fromToken) == 0 ? 0 : 1;
     }
 
-    public Task CreateTable() => Execute($"CREATE TABLE IF NOT EXISTS {History} (profileid uuid, part uuid, year int, data blob, "
-        + "PRIMARY KEY ((profileid, part), year)) WITH CLUSTERING ORDER BY (year DESC)");
+    public Task CreateTable() => Execute($"CREATE TABLE IF NOT EXISTS {History} (profileid uuid, part uuid, quarter int, revision int, data blob, "
+        + "PRIMARY KEY ((profileid, part), quarter)) WITH CLUSTERING ORDER BY (quarter DESC)");
 
     /// <returns>the number of profiles that failed</returns>
     public async Task<int> MoveAll(bool delete, long fromToken)
@@ -195,77 +200,71 @@ public class ProfileHistory(ISession session, double maxMbPerSecond = 0)
 
     public async Task Move(Guid profileId, bool delete)
     {
-        await foreach (var member in ReadMembers(profileId))
-            foreach (var year in Movable(member, DateTimeOffset.UtcNow).GroupBy(r => r.SavedAt.UtcDateTime.Year))
-                await MoveYear(profileId, member[0].Part, year.Key, year.ToList(), delete);
+        var rows = (await Execute($"SELECT part, lastchange, savedat FROM {Profiles} WHERE profileid = ?", profileId))
+            .Select(r => new StoredRow(r.GetValue<Guid>(0), r.GetValue<DateTimeOffset>(1), r.GetValue<DateTimeOffset?>(2))).ToList();
+        foreach (var block in rows.GroupBy(r => r.Part).SelectMany(m => Movable(m, DateTimeOffset.UtcNow)).GroupBy(r => (r.Part, r.Quarter)))
+            await MoveQuarter(profileId, block.Key.Part, block.Key.Quarter, block, delete);
     }
 
-    /// <summary>All but the version CacheService serves and those in the future, rows are newest first</summary>
-    private static IEnumerable<StoredRow> Movable(List<StoredRow> rows, DateTimeOffset now)
+    /// <summary>All but the version CacheService serves, incomplete ones and those in the future, rows are newest first</summary>
+    private static IEnumerable<StoredRow> Movable(IEnumerable<StoredRow> rows, DateTimeOffset now)
     {
         var served = rows.FirstOrDefault(r => r.LastChange < now.AddHours(1));
-        return rows.Where(r => r != served && r.LastChange <= now);
+        return rows.Where(r => r != served && r.LastChange <= now && r.SavedAt != null);
     }
 
-    private async IAsyncEnumerable<List<StoredRow>> ReadMembers(Guid profileId)
+    private async Task MoveQuarter(Guid profileId, Guid part, int quarter, IEnumerable<StoredRow> rows, bool delete)
     {
-        var member = new List<StoredRow>();
-        // small pages, a single row can be megabytes
-        foreach (var row in await session.ExecuteAsync(Statement(SelectRows, profileId).SetPageSize(10)))
+        var stored = (await Execute($"SELECT data, revision FROM {History} WHERE profileid = ? AND part = ? AND quarter = ?", profileId, part, quarter)).FirstOrDefault();
+        var versions = stored == null ? new() : HistoryBlock.Decode(stored.GetValue<byte[]>(0));
+        var revision = stored?.GetValue<int>(1);
+        var moved = new List<(DateTimeOffset LastChange, long WriteTime)>();
+        long chars = 0;
+        foreach (var row in rows)
         {
-            var next = ToRow(row);
-            if (next == null)
+            var found = (await Execute($"SELECT data, writetime(data) FROM {Profiles} WHERE profileid = ? AND part = ? AND lastchange = ?",
+                profileId, part, row.LastChange)).FirstOrDefault();
+            if (found?.GetValue<string>(0) is not { } json)
                 continue;
-            await Throttle(next.Data.Length);
-            if (member.Count > 0 && member[0].Part != next.Part)
-            {
-                yield return member;
-                member = new();
-            }
-            member.Add(next);
+            if ((chars += json.Length) > MaxBlockChars)
+                throw new InvalidDataException($"quarter {quarter} of {part} is too large for one block");
+            await Throttle(json.Length);
+            versions.Add(HistoryBlock.Parse(row.LastChange, row.SavedAt!.Value, json));
+            moved.Add((row.LastChange, found.GetValue<long>(1)));
         }
-        if (member.Count > 0)
-            yield return member;
-    }
-
-    /// <returns>null for incomplete rows, they stay where they are</returns>
-    private static StoredRow? ToRow(Row row)
-    {
-        var savedAt = row.GetValue<DateTimeOffset?>(2);
-        var data = row.GetValue<string>(3);
-        if (savedAt == null || data == null)
-            return null;
-        return new(row.GetValue<Guid>(0), row.GetValue<DateTimeOffset>(1), savedAt.Value, data, row.GetValue<long>(4));
-    }
-
-    private async Task MoveYear(Guid profileId, Guid part, int year, List<StoredRow> rows, bool delete)
-    {
-        var existing = await Execute($"SELECT data FROM {History} WHERE profileid = ? AND part = ? AND year = ?", profileId, part, year);
-        var stored = existing.SelectMany(r => HistoryBlock.Decode(r.GetValue<byte[]>(0)));
-        var block = HistoryBlock.EncodeVerified(stored.Concat(rows.Select(r => HistoryBlock.Parse(r.LastChange, r.SavedAt, r.Data))).ToList());
-        await Execute($"INSERT INTO {History} (profileid, part, year, data) VALUES (?, ?, ?, ?)", profileId, part, year, block);
+        if (moved.Count == 0)
+            return;
+        await Replace(profileId, part, quarter, HistoryBlock.EncodeVerified(versions), revision);
         if (!delete)
             return;
         // the write time of the read row keeps a row that was overwritten in the meantime
-        foreach (var row in rows)
+        foreach (var (lastChange, writeTime) in moved)
             await Execute($"DELETE FROM {Profiles} USING TIMESTAMP ? WHERE profileid = ? AND part = ? AND lastchange = ?",
-                row.WriteTime, profileId, part, row.LastChange);
+                writeTime, profileId, part, lastChange);
+    }
+
+    /// <summary>Fails if another instance has changed the block since it was read</summary>
+    private async Task Replace(Guid profileId, Guid part, int quarter, byte[] block, int? revision)
+    {
+        var result = await Execute($"UPDATE {History} SET data = ?, revision = ? WHERE profileid = ? AND part = ? AND quarter = ? IF revision = ?",
+            block, (revision ?? 0) + 1, profileId, part, quarter, revision!);
+        if (!result.First().GetValue<bool>("[applied]"))
+            throw new InvalidOperationException($"quarter {quarter} of {part} was changed by another instance");
     }
 
     /// <summary>Every known version of a member (or the profile itself for an empty part), oldest first</summary>
     public async Task<List<(DateTimeOffset LastChange, DateTimeOffset SavedAt, string Data)>> ReadVersions(Guid profileId, Guid part)
     {
         // rows before blocks, so a concurrently moved version is found in one of them
-        var rows = (await Execute(SelectRows + " AND part = ?", profileId, part)).Select(ToRow).OfType<StoredRow>()
-            .Select(r => (r.LastChange, r.SavedAt, r.Data)).ToList();
+        var rows = (await Execute($"SELECT lastchange, savedat, data FROM {Profiles} WHERE profileid = ? AND part = ?", profileId, part))
+            .Select(r => (LastChange: r.GetValue<DateTimeOffset>(0), SavedAt: r.GetValue<DateTimeOffset?>(1) ?? r.GetValue<DateTimeOffset>(0), Data: r.GetValue<string>(2))).ToList();
         var blocks = await Execute($"SELECT data FROM {History} WHERE profileid = ? AND part = ?", profileId, part);
         var moved = blocks.SelectMany(r => HistoryBlock.Decode(r.GetValue<byte[]>(0)))
             .Select(v => (v.LastChange, v.SavedAt, Data: HistoryBlock.ToJson(v)));
         return rows.Concat(moved).DistinctBy(v => (v.LastChange, v.SavedAt)).OrderBy(v => v.LastChange).ThenBy(v => v.SavedAt).ToList();
     }
 
-    private Task Throttle(int bytes) => maxMbPerSecond <= 0 ? Task.CompletedTask
-        : Task.Delay(TimeSpan.FromSeconds(bytes / (maxMbPerSecond * 1_000_000)));
+    private Task Throttle(int bytes) => Task.Delay(TimeSpan.FromSeconds(bytes / (maxMbPerSecond * 1_000_000)));
 
     private static IStatement Statement(string cql, params object[] values)
         => new SimpleStatement(cql, values).SetConsistencyLevel(ConsistencyLevel.Quorum);

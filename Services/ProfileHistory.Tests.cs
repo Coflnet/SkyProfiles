@@ -20,6 +20,8 @@ public class ProfileHistoryTests
     private Dictionary<int, byte[]> blocks = null!;
     private List<SimpleStatement> writes = null!;
     private ProfileHistory history = null!;
+    private int revision;
+    private bool changedByOther;
 
     [SetUp]
     public void Setup()
@@ -27,6 +29,8 @@ public class ProfileHistoryTests
         rows = new();
         blocks = new();
         writes = new();
+        changedByOther = false;
+        AppContext.SetSwitch("System.IO.Compression.UseStrictValidation", true);
         var session = new Mock<ISession>();
         session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>())).ReturnsAsync((IStatement s) => Answer((SimpleStatement)s));
         history = new ProfileHistory(session.Object);
@@ -35,14 +39,22 @@ public class ProfileHistoryTests
     private RowSet Answer(SimpleStatement query)
     {
         Assert.That(query.ConsistencyLevel, Is.EqualTo(ConsistencyLevel.Quorum));
-        if (query.QueryString.StartsWith("SELECT part"))
-            return new Rows(rows);
-        if (query.QueryString.StartsWith("SELECT data"))
-            return new Rows(blocks.Where(b => query.QueryValues.Length < 3 || b.Key == (int)query.QueryValues[2]).Select(b => new object?[] { b.Value }));
+        var (cql, values) = (query.QueryString, query.QueryValues);
+        if (cql.StartsWith("SELECT part"))
+            return new Rows(rows.Select(r => r[..3]));
+        if (cql.StartsWith("SELECT lastchange"))
+            return new Rows(rows.Select(r => r[1..4]));
+        if (cql.StartsWith("SELECT data, writetime"))
+            return new Rows(rows.Where(r => r[1]!.Equals(values[2])).Select(r => r[3..]));
+        if (cql.StartsWith("SELECT data"))
+            return new Rows(blocks.Where(b => values.Length < 3 || b.Key == (int)values[2]).Select(b => new object?[] { b.Value, revision }));
         writes.Add(query);
-        if (query.QueryString.StartsWith("INSERT"))
-            blocks[(int)query.QueryValues[2]] = (byte[])query.QueryValues[3];
-        return new RowSet();
+        if (!cql.StartsWith("UPDATE"))
+            return new RowSet();
+        var applied = Equals(values[5], blocks.Count == 0 ? null : revision) && !changedByOther;
+        if (applied)
+            (blocks[(int)values[4]], revision) = ((byte[])values[0], (int)values[1]);
+        return new Rows([[applied]]);
     }
 
     private void AddRow(TimeSpan age, string data, long writeTime = 1)
@@ -62,13 +74,16 @@ public class ProfileHistoryTests
         return new StreamReader(gzip).ReadToEnd();
     }
 
+    // ends in the middle, but its last bytes look like the right length
+    private const string Truncated = "H4sIAAAAAAAE/wEIAPf/BAAAAA==";
+
     [Test]
     public void RoundTripRestoresEscapedInventoriesAndKeepsBrokenOnesAsText()
     {
         var items = string.Concat(Enumerable.Range(0, 300).Select(i => Guid.NewGuid()));
         var escaped = Gzip(items).Replace("+", "\\u002B").Replace("/", "\\/").Replace("=", "\\u003d");
         var cut = Gzip(items)[..200];
-        var json = $"{{\"a\":\"{escaped}\",\"broken\":\"H4sIAAAA\",\"cut\":\"{cut}\",\"name\":\"ä\"}}";
+        var json = $"{{\"a\":\"{escaped}\",\"broken\":\"H4sIAAAA\",\"cut\":\"{cut}\",\"sameLength\":\"{Truncated}\",\"name\":\"ä\"}}";
 
         var block = HistoryBlock.EncodeVerified([HistoryBlock.Parse(now, now, json)]);
         var version = HistoryBlock.Decode(block).Single();
@@ -79,6 +94,7 @@ public class ProfileHistoryTests
         Assert.That(Unzip(restored.RootElement.GetProperty("a").GetString()!), Is.EqualTo(items));
         Assert.That(restored.RootElement.GetProperty("broken").GetString(), Is.EqualTo("H4sIAAAA"));
         Assert.That(restored.RootElement.GetProperty("cut").GetString(), Is.EqualTo(cut));
+        Assert.That(restored.RootElement.GetProperty("sameLength").GetString(), Is.EqualTo(Truncated));
         Assert.That(restored.RootElement.GetProperty("name").GetString(), Is.EqualTo("ä"));
     }
 
@@ -95,7 +111,7 @@ public class ProfileHistoryTests
         var delete = writes.Single(w => w.QueryString.StartsWith("DELETE"));
         Assert.That(delete.QueryString, Does.Contain("USING TIMESTAMP ?"));
         Assert.That(delete.QueryValues, Is.EqualTo(new object[] { 42L, profile, member, now.AddDays(-1) }));
-        Assert.That(writes[0].QueryString, Does.StartWith("INSERT"));
+        Assert.That(writes[0].QueryString, Does.StartWith("UPDATE"));
     }
 
     [Test]
@@ -112,7 +128,7 @@ public class ProfileHistoryTests
 
         Assert.That(first, Is.EqualTo(1));
         Assert.That(blocks.Values, Is.EqualTo(merged));
-        Assert.That(writes, Has.All.Matches<SimpleStatement>(w => w.QueryString.StartsWith("INSERT")));
+        Assert.That(writes, Has.All.Matches<SimpleStatement>(w => w.QueryString.StartsWith("UPDATE")));
         var versions = await history.ReadVersions(profile, member);
         Assert.That(versions.Select(v => v.Data), Is.EqualTo(new[] { "{\"v\":1}", "{\"v\":2}", "{\"v\":3}" }));
     }
@@ -124,10 +140,22 @@ public class ProfileHistoryTests
         AddRow(TimeSpan.FromSeconds(1), "{\"v\":\"row\"}");
         var time = now.AddSeconds(-1);
         // the stored version claims the same times with different content
-        blocks[time.UtcDateTime.Year] = HistoryBlock.EncodeVerified([HistoryBlock.Parse(time, time, "{\"v\":\"block\"}")]);
+        blocks[time.UtcDateTime.Year * 10 + (time.UtcDateTime.Month + 2) / 3] = HistoryBlock.EncodeVerified([HistoryBlock.Parse(time, time, "{\"v\":\"block\"}")]);
 
         Assert.ThrowsAsync<InvalidDataException>(() => history.Move(profile, true));
         Assert.That(writes, Is.Empty);
+    }
+
+    [Test]
+    public void BlockChangedByAnotherInstanceIsNotReplacedAndNothingDeleted()
+    {
+        AddRow(TimeSpan.Zero, "{}");
+        AddRow(TimeSpan.FromSeconds(1), "{\"v\":1}");
+        changedByOther = true;
+
+        Assert.ThrowsAsync<InvalidOperationException>(() => history.Move(profile, true));
+        Assert.That(blocks, Is.Empty);
+        Assert.That(writes.Single().QueryString, Does.EndWith("IF revision = ?"));
     }
 
     private class Rows : RowSet
@@ -151,6 +179,8 @@ public class ProfileHistoryTests
             if (value is DateTimeOffset optional) row.Setup(r => r.GetValue<DateTimeOffset?>(i)).Returns(optional);
             if (value is string text) row.Setup(r => r.GetValue<string>(i)).Returns(text);
             if (value is long number) row.Setup(r => r.GetValue<long>(i)).Returns(number);
+            if (value is int revision) row.Setup(r => r.GetValue<int>(i)).Returns(revision);
+            if (value is bool applied) row.Setup(r => r.GetValue<bool>("[applied]")).Returns(applied);
             if (value is byte[] bytes) row.Setup(r => r.GetValue<byte[]>(i)).Returns(bytes);
         }
     }

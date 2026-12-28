@@ -18,10 +18,10 @@ namespace Sky.PlayerInfo
         public static async Task Main(string[] args)
         {
             Console.WriteLine("uuid: " + new Guid("9b5f43a35815412f837f99944af4faf8"));
-            if (args.FirstOrDefault() == "move-history")
+            if (args.Contains("move-history"))
             {
                 // the job's options are not configuration values
-                using var job = CreateHostBuilder([]).Build();
+                using var job = CreateHostBuilder(args.TakeWhile(a => a != "move-history").ToArray()).Build();
                 Environment.ExitCode = await ProfileHistory.Run(job.Services.GetRequiredService<ISession>(), args);
                 return;
             }
