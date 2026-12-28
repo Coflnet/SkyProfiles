@@ -117,7 +117,7 @@ public class CacheService
                         LastChange = lastChange,
                         SavedAt = DateTime.UtcNow
                     };
-                    await profiles.Insert(playerProfile).ExecuteAsync();
+                    await profiles.Insert(playerProfile).SetConsistencyLevel(ConsistencyLevel.LocalQuorum).ExecuteAsync();
                     stored.Add(playerProfile);
                 }
             }
@@ -139,10 +139,10 @@ public class CacheService
                     LastChange = GetHighestTimestamp(serializedProfile),
                     SavedAt = DateTime.UtcNow
                 };
-                await profiles.Insert(overallEntry).ExecuteAsync();
+                await profiles.Insert(overallEntry).SetConsistencyLevel(ConsistencyLevel.LocalQuorum).ExecuteAsync();
                 stored.Add(overallEntry);
             }
-            // only the latest version is ever read
+            // only the latest version is ever read, a quorum has it so the delete can not remove the last copy
             foreach (var latest in stored.Where(ReplacesOlderVersions))
                 await profiles.Where(p => p.ProfileId == latest.ProfileId && p.Part == latest.Part && p.LastChange < latest.LastChange).Delete().ExecuteAsync();
             var selected = generalInfo.profiles.Where(p => p.selected).FirstOrDefault();
