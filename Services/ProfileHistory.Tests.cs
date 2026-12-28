@@ -20,8 +20,9 @@ public class ProfileHistoryTests
     private Dictionary<int, byte[]> blocks = null!;
     private List<SimpleStatement> writes = null!;
     private ProfileHistory history = null!;
-    private int revision;
+    private Dictionary<int, int> revisions = null!;
     private bool changedByOther;
+    private object? refreshedAt;
 
     [SetUp]
     public void Setup()
@@ -29,7 +30,9 @@ public class ProfileHistoryTests
         rows = new();
         blocks = new();
         writes = new();
+        revisions = new();
         changedByOther = false;
+        refreshedAt = null;
         AppContext.SetSwitch("System.IO.Compression.UseStrictValidation", true);
         var session = new Mock<ISession>();
         session.Setup(s => s.ExecuteAsync(It.IsAny<IStatement>())).ReturnsAsync((IStatement s) => Answer((SimpleStatement)s));
@@ -45,15 +48,16 @@ public class ProfileHistoryTests
         if (cql.StartsWith("SELECT lastchange"))
             return new Rows(rows.Select(r => r[1..4]));
         if (cql.StartsWith("SELECT data, writetime"))
-            return new Rows(rows.Where(r => r[1]!.Equals(values[2])).Select(r => r[3..]));
+            return new Rows(rows.Where(r => r[1]!.Equals(values[2])).Select(r => new[] { r[3], r[4], refreshedAt ?? r[2] }));
         if (cql.StartsWith("SELECT data"))
-            return new Rows(blocks.Where(b => values.Length < 3 || b.Key == (int)values[2]).Select(b => new object?[] { b.Value, revision }));
+            return new Rows(blocks.Where(b => values.Length < 3 || b.Key == (int)values[2]).Select(b => new object?[] { b.Value, revisions.GetValueOrDefault(b.Key) }));
         writes.Add(query);
         if (!cql.StartsWith("UPDATE"))
             return new RowSet();
-        var applied = Equals(values[5], blocks.Count == 0 ? null : revision) && !changedByOther;
+        var quarter = (int)values[4];
+        var applied = Equals(values[5], blocks.ContainsKey(quarter) ? revisions.GetValueOrDefault(quarter) : null) && !changedByOther;
         if (applied)
-            (blocks[(int)values[4]], revision) = ((byte[])values[0], (int)values[1]);
+            (blocks[quarter], revisions[quarter]) = ((byte[])values[0], (int)values[1]);
         return new Rows([[applied]]);
     }
 
@@ -142,7 +146,7 @@ public class ProfileHistoryTests
         // the stored version claims the same times with different content
         blocks[time.UtcDateTime.Year * 10 + (time.UtcDateTime.Month + 2) / 3] = HistoryBlock.EncodeVerified([HistoryBlock.Parse(time, time, "{\"v\":\"block\"}")]);
 
-        Assert.ThrowsAsync<InvalidDataException>(() => history.Move(profile, true));
+        Assert.ThrowsAsync<AggregateException>(() => history.Move(profile, true));
         Assert.That(writes, Is.Empty);
     }
 
@@ -153,9 +157,43 @@ public class ProfileHistoryTests
         AddRow(TimeSpan.FromSeconds(1), "{\"v\":1}");
         changedByOther = true;
 
-        Assert.ThrowsAsync<InvalidOperationException>(() => history.Move(profile, true));
+        Assert.ThrowsAsync<AggregateException>(() => history.Move(profile, true));
         Assert.That(blocks, Is.Empty);
         Assert.That(writes.Single().QueryString, Does.EndWith("IF revision = ?"));
+    }
+
+    [Test]
+    public async Task RowRefreshedWhileReadingWaitsForTheNextRun()
+    {
+        AddRow(TimeSpan.Zero, "{}");
+        AddRow(TimeSpan.FromSeconds(1), "{\"v\":1}");
+        refreshedAt = (DateTimeOffset?)now;
+
+        await history.Move(profile, true);
+
+        Assert.That(writes, Is.Empty);
+    }
+
+    [Test]
+    public async Task SizeLimitCountsStoredVersionsOnceAndOnlyStopsItsQuarter()
+    {
+        var normal = ProfileHistory.MaxBlockBytes;
+        ProfileHistory.MaxBlockBytes = 20;
+        try
+        {
+            AddRow(TimeSpan.Zero, "{}");
+            AddRow(TimeSpan.FromSeconds(1), "{\"v\":\"123456\"}");
+            await history.Move(profile, false);
+            await history.Move(profile, false);
+            AddRow(TimeSpan.FromSeconds(2), "{\"v\":\"abcdef\"}");
+            AddRow(TimeSpan.FromDays(200), "{\"v\":\"old\"}");
+            Assert.ThrowsAsync<AggregateException>(() => history.Move(profile, false));
+        }
+        finally
+        {
+            ProfileHistory.MaxBlockBytes = normal;
+        }
+        Assert.That(blocks.Values.SelectMany(HistoryBlock.Decode).Select(HistoryBlock.ToJson), Is.EquivalentTo(new[] { "{\"v\":\"123456\"}", "{\"v\":\"old\"}" }));
     }
 
     private class Rows : RowSet

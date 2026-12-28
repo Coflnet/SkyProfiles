@@ -18,6 +18,7 @@ public record Piece(bool Gzipped, byte[] Bytes);
 public record ProfileVersion(DateTimeOffset LastChange, DateTimeOffset SavedAt, Piece[] Pieces)
 {
     public (long, long) Key => (LastChange.ToUnixTimeMilliseconds(), SavedAt.ToUnixTimeMilliseconds());
+    public long Size => Pieces.Sum(p => (long)p.Bytes.Length);
     public bool SameContent(ProfileVersion other) => Pieces.Length == other.Pieces.Length
         && Pieces.Zip(other.Pieces).All(p => p.First.Gzipped == p.Second.Gzipped && p.First.Bytes.AsSpan().SequenceEqual(p.Second.Bytes));
 }
@@ -137,8 +138,8 @@ public class ProfileHistory(ISession session, double maxMbPerSecond = 1000)
 {
     private const string Profiles = "hypixel_skyblock_profiles";
     private const string History = "hypixel_skyblock_profile_history";
-    // a block needs about ten times its JSON as memory, larger quarters stay in the table and are reported
-    private const int MaxBlockChars = 300_000_000;
+    // encoding needs several times this as memory, larger quarters stay in the table and are reported
+    internal static long MaxBlockBytes = 500_000_000;
 
     private record StoredRow(Guid Part, DateTimeOffset LastChange, DateTimeOffset? SavedAt)
     {
@@ -151,8 +152,6 @@ public class ProfileHistory(ISession session, double maxMbPerSecond = 1000)
         string Option(string name) => args.SkipWhile(a => a != name).Skip(1).FirstOrDefault() ?? "";
         var rate = args.Contains("--max-mb-per-second") ? double.Parse(Option("--max-mb-per-second"), System.Globalization.CultureInfo.InvariantCulture) : 5;
         var fromToken = args.Contains("--from-token") ? long.Parse(Option("--from-token")) : long.MinValue;
-        // otherwise cut off inventories can pass as complete ones
-        AppContext.SetSwitch("System.IO.Compression.UseStrictValidation", true);
         var history = new ProfileHistory(session, rate);
         await history.CreateTable();
         return await history.MoveAll(args.Contains("--delete"), fromToken) == 0 ? 0 : 1;
@@ -202,8 +201,20 @@ public class ProfileHistory(ISession session, double maxMbPerSecond = 1000)
     {
         var rows = (await Execute($"SELECT part, lastchange, savedat FROM {Profiles} WHERE profileid = ?", profileId))
             .Select(r => new StoredRow(r.GetValue<Guid>(0), r.GetValue<DateTimeOffset>(1), r.GetValue<DateTimeOffset?>(2))).ToList();
+        var errors = new List<Exception>();
         foreach (var block in rows.GroupBy(r => r.Part).SelectMany(m => Movable(m, DateTimeOffset.UtcNow)).GroupBy(r => (r.Part, r.Quarter)))
-            await MoveQuarter(profileId, block.Key.Part, block.Key.Quarter, block, delete);
+        {
+            try
+            {
+                await MoveQuarter(profileId, block.Key.Part, block.Key.Quarter, block, delete);
+            }
+            catch (Exception e)
+            {
+                errors.Add(e);
+            }
+        }
+        if (errors.Count > 0)
+            throw new AggregateException(errors);
     }
 
     /// <summary>All but the version CacheService serves, incomplete ones and those in the future, rows are newest first</summary>
@@ -219,18 +230,22 @@ public class ProfileHistory(ISession session, double maxMbPerSecond = 1000)
         var versions = stored == null ? new() : HistoryBlock.Decode(stored.GetValue<byte[]>(0));
         var revision = stored?.GetValue<int>(1);
         var moved = new List<(DateTimeOffset LastChange, long WriteTime)>();
-        long chars = 0;
+        var size = versions.Sum(v => v.Size);
         foreach (var row in rows)
         {
-            var found = (await Execute($"SELECT data, writetime(data) FROM {Profiles} WHERE profileid = ? AND part = ? AND lastchange = ?",
+            var found = (await Execute($"SELECT data, writetime(data), savedat FROM {Profiles} WHERE profileid = ? AND part = ? AND lastchange = ?",
                 profileId, part, row.LastChange)).FirstOrDefault();
-            if (found?.GetValue<string>(0) is not { } json)
+            // a row that was refreshed since its key was read waits for the next run
+            if (found?.GetValue<string>(0) is not { } json || found.GetValue<DateTimeOffset?>(2) != row.SavedAt)
                 continue;
-            if ((chars += json.Length) > MaxBlockChars)
-                throw new InvalidDataException($"quarter {quarter} of {part} is too large for one block");
             await Throttle(json.Length);
-            versions.Add(HistoryBlock.Parse(row.LastChange, row.SavedAt!.Value, json));
+            var version = HistoryBlock.Parse(row.LastChange, row.SavedAt!.Value, json);
             moved.Add((row.LastChange, found.GetValue<long>(1)));
+            if (versions.Any(v => v.Key == version.Key && v.SameContent(version)))
+                continue;
+            versions.Add(version);
+            if ((size += version.Size) > MaxBlockBytes)
+                throw new InvalidDataException($"quarter {quarter} of {part} is too large for one block");
         }
         if (moved.Count == 0)
             return;
@@ -267,7 +282,8 @@ public class ProfileHistory(ISession session, double maxMbPerSecond = 1000)
     private Task Throttle(int bytes) => Task.Delay(TimeSpan.FromSeconds(bytes / (maxMbPerSecond * 1_000_000)));
 
     private static IStatement Statement(string cql, params object[] values)
-        => new SimpleStatement(cql, values).SetConsistencyLevel(ConsistencyLevel.Quorum);
+        // small pages, a row can be megabytes even if only its key is asked for
+        => new SimpleStatement(cql, values).SetConsistencyLevel(ConsistencyLevel.Quorum).SetPageSize(100);
 
     private Task<RowSet> Execute(string cql, params object[] values) => session.ExecuteAsync(Statement(cql, values));
 }
