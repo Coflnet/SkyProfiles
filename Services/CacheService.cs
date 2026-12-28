@@ -21,6 +21,7 @@ public class CacheService
     private IConfiguration config;
     private IProxyApi proxyApi;
     Table<ProfileEntry> profiles;
+    IMapper mapper;
     Table<ActiveProfile> activeProfiles;
     Table<HypixelProfile> hypixelProfiles;
     Table<MuseumProfile> museumProfiles;
@@ -32,11 +33,13 @@ public class CacheService
 
         var mapping = new MappingConfiguration().Define(
                 new Map<ProfileEntry>()
+                .TableName("hypixel_skyblock_profiles")
                 .PartitionKey(p => p.ProfileId)
                 .ClusteringKey(p => p.Part, SortOrder.Descending)
                 .ClusteringKey(p => p.LastChange, SortOrder.Descending));
 
-        profiles = new Table<ProfileEntry>(session, mapping, "hypixel_skyblock_profiles");
+        profiles = new Table<ProfileEntry>(session, mapping);
+        mapper = new Mapper(session, mapping);
 
         var activeMapping = new MappingConfiguration().Define(
                 new Map<ActiveProfile>()
@@ -102,7 +105,8 @@ public class CacheService
             // players without SkyBlock data come back as "profiles": null
             if (members?.profiles == null)
                 return entry?.Data;
-            var stored = new List<ProfileEntry>();
+            // an unreadable response must not replace anything
+            var generalInfo = JsonSerializer.Deserialize<Root>(response);
             foreach (var profile in members.profiles)
             {
                 foreach (var member in profile.members)
@@ -117,11 +121,9 @@ public class CacheService
                         LastChange = lastChange,
                         SavedAt = DateTime.UtcNow
                     };
-                    await profiles.Insert(playerProfile).SetConsistencyLevel(ConsistencyLevel.LocalQuorum).ExecuteAsync();
-                    stored.Add(playerProfile);
+                    await Store(playerProfile);
                 }
             }
-            var generalInfo = JsonSerializer.Deserialize<Root>(response);
             foreach (var profile in generalInfo.profiles)
             {
                 foreach (var member in profile.members.Keys)
@@ -139,12 +141,8 @@ public class CacheService
                     LastChange = GetHighestTimestamp(serializedProfile),
                     SavedAt = DateTime.UtcNow
                 };
-                await profiles.Insert(overallEntry).SetConsistencyLevel(ConsistencyLevel.LocalQuorum).ExecuteAsync();
-                stored.Add(overallEntry);
+                await Store(overallEntry);
             }
-            // only the latest version is ever read, a quorum has it so the delete can not remove the last copy
-            foreach (var latest in stored.Where(ReplacesOlderVersions))
-                await profiles.Where(p => p.ProfileId == latest.ProfileId && p.Part == latest.Part && p.LastChange < latest.LastChange).Delete().ExecuteAsync();
             var selected = generalInfo.profiles.Where(p => p.selected).FirstOrDefault();
             if (selected != null)
             {
@@ -163,6 +161,20 @@ public class CacheService
             entry = await profiles.Where(p => p.ProfileId == profileId && p.Part == playerId && p.LastChange < nowSafe).FirstOrDefault().ExecuteAsync();
         }
         return entry?.Data;
+    }
+
+    /// <summary>Only the latest version is ever read, the older ones are dropped with the same write so none is lost if it fails</summary>
+    private async Task Store(ProfileEntry entry)
+    {
+        if (!ReplacesOlderVersions(entry))
+        {
+            await profiles.Insert(entry).ExecuteAsync();
+            return;
+        }
+        var batch = mapper.CreateBatch(BatchType.Unlogged);
+        batch.Insert(entry);
+        batch.Delete<ProfileEntry>("WHERE ProfileId = ? AND Part = ? AND LastChange < ?", entry.ProfileId, entry.Part, entry.LastChange);
+        await mapper.ExecuteAsync(batch);
     }
 
     /// <summary>The older version may be the only complete one</summary>
