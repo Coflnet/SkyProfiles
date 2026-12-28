@@ -131,6 +131,19 @@ public static class HistoryBlock
     }
 }
 
+/// <summary>One slow read must not end a run of many hours. Conditional writes are not repeated, they may have been applied.</summary>
+internal class RetryReads : IRetryPolicy
+{
+    public RetryDecision OnReadTimeout(IStatement query, ConsistencyLevel cl, int required, int received, bool dataRetrieved, int retries)
+        => retries < 5 ? RetryDecision.Retry(cl) : RetryDecision.Rethrow();
+
+    public RetryDecision OnWriteTimeout(IStatement query, ConsistencyLevel cl, string writeType, int required, int received, int retries)
+        => RetryDecision.Rethrow();
+
+    public RetryDecision OnUnavailable(IStatement query, ConsistencyLevel cl, int required, int alive, int retries)
+        => RetryDecision.Rethrow();
+}
+
 /// <summary>
 /// Moves old profile versions into one compressed block per member and quarter
 /// </summary>
@@ -178,6 +191,9 @@ public class ProfileHistory(ISession session, double maxMbPerSecond = 1000)
             if (!await TryMove(profileId, delete))
                 failed++;
             done++;
+            // the enumerator would fetch the next page itself, but gives up after 20 seconds
+            if (ids.GetAvailableWithoutFetching() == 0)
+                await ids.FetchMoreResultsAsync();
         }
         Console.WriteLine($"move-history: finished, {done} profiles, {failed} failed");
         return failed;
@@ -283,7 +299,7 @@ public class ProfileHistory(ISession session, double maxMbPerSecond = 1000)
 
     private static IStatement Statement(string cql, params object[] values)
         // small pages, a row can be megabytes even if only its key is asked for
-        => new SimpleStatement(cql, values).SetConsistencyLevel(ConsistencyLevel.Quorum).SetPageSize(100);
+        => new SimpleStatement(cql, values).SetConsistencyLevel(ConsistencyLevel.Quorum).SetPageSize(100).SetRetryPolicy(new RetryReads());
 
     private Task<RowSet> Execute(string cql, params object[] values) => session.ExecuteAsync(Statement(cql, values));
 }

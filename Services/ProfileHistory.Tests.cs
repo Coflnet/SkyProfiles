@@ -196,6 +196,18 @@ public class ProfileHistoryTests
         Assert.That(blocks.Values.SelectMany(HistoryBlock.Decode).Select(HistoryBlock.ToJson), Is.EquivalentTo(new[] { "{\"v\":\"123456\"}", "{\"v\":\"old\"}" }));
     }
 
+    [Test]
+    public async Task OnlyReadsThatTimedOutAreRepeated()
+    {
+        AddRow(TimeSpan.Zero, "{}");
+        AddRow(TimeSpan.FromDays(1), "{}");
+        await history.Move(profile, false);
+        var policy = writes.Single().RetryPolicy;
+        Assert.That(policy.OnReadTimeout(null, ConsistencyLevel.Quorum, 2, 0, false, 4).DecisionType, Is.EqualTo(RetryDecision.RetryDecisionType.Retry));
+        Assert.That(policy.OnReadTimeout(null, ConsistencyLevel.Quorum, 2, 0, false, 5).DecisionType, Is.EqualTo(RetryDecision.RetryDecisionType.Rethrow));
+        Assert.That(policy.OnWriteTimeout(null, ConsistencyLevel.Quorum, "CAS", 2, 0, 0).DecisionType, Is.EqualTo(RetryDecision.RetryDecisionType.Rethrow));
+    }
+
     private class Rows : RowSet
     {
         public Rows(IEnumerable<object?[]> values)
