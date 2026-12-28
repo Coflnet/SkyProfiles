@@ -158,8 +158,8 @@ public class CacheServiceTests
         deletes.Should().OnlyContain(d => Regex.IsMatch(d.query, "LastChange\"? < \\?"), "the version just stored has to stay");
         deletes.Should().OnlyContain(d => d.values.Last().Equals(DateTimeOffset.FromUnixTimeMilliseconds(changedAt)));
         deletes.Select(d => d.values[1]).Should().Equal(new object[] { player, Guid.Empty }.TakeLast(expectedDeletes));
-        bound.Count(b => b.query.StartsWith("INSERT INTO hypixel_skyblock_profiles")).Should().Be(expectedDeletes == 0 ? 0 : 2);
-        session.Verify(s => s.ExecuteAsync(It.IsAny<BatchStatement>(), It.IsAny<string>()), Times.Exactly(expectedDeletes), "insert and delete are one write");
+        bound.Count(b => b.query.StartsWith("INSERT INTO hypixel_skyblock_profiles")).Should().Be(expectedDeletes == 0 ? 1 : 2);
+        session.Verify(s => s.ExecuteAsync(It.IsAny<BatchStatement>(), It.IsAny<string>()), Times.Exactly(expectedDeletes == 0 ? 1 : 2), "insert and delete are one write");
     }
 
     private class CachedRows : RowSet

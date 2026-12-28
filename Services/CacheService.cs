@@ -105,8 +105,6 @@ public class CacheService
             // players without SkyBlock data come back as "profiles": null
             if (members?.profiles == null)
                 return entry?.Data;
-            // an unreadable response must not replace anything
-            var generalInfo = JsonSerializer.Deserialize<Root>(response);
             foreach (var profile in members.profiles)
             {
                 foreach (var member in profile.members)
@@ -124,6 +122,7 @@ public class CacheService
                     await Store(playerProfile);
                 }
             }
+            var generalInfo = JsonSerializer.Deserialize<Root>(response);
             foreach (var profile in generalInfo.profiles)
             {
                 foreach (var member in profile.members.Keys)
@@ -166,14 +165,10 @@ public class CacheService
     /// <summary>Only the latest version is ever read, the older ones are dropped with the same write so none is lost if it fails</summary>
     private async Task Store(ProfileEntry entry)
     {
-        if (!ReplacesOlderVersions(entry))
-        {
-            await profiles.Insert(entry).ExecuteAsync();
-            return;
-        }
         var batch = mapper.CreateBatch(BatchType.Unlogged);
         batch.Insert(entry);
-        batch.Delete<ProfileEntry>("WHERE ProfileId = ? AND Part = ? AND LastChange < ?", entry.ProfileId, entry.Part, entry.LastChange);
+        if (ReplacesOlderVersions(entry))
+            batch.Delete<ProfileEntry>("WHERE ProfileId = ? AND Part = ? AND LastChange < ?", entry.ProfileId, entry.Part, entry.LastChange);
         await mapper.ExecuteAsync(batch);
     }
 
